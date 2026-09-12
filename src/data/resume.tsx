@@ -47,7 +47,7 @@ export const DATA = {
       icon: Icons.globe,
       badges: [
         {
-          title: "600+ problems solved",
+          title: "650+ problems solved",
           variant: "secondary",
         },
       ],
@@ -166,6 +166,35 @@ export const DATA = {
     },
   ],
   projects: [
+    
+    {
+      title: "Shopping Assistent Agent E-commerce Platform",
+      href: "https://ecommerce-delta-bice-74.vercel.app/",
+      dates: "Mar 2026",
+      active: true,
+     description:
+  "Built a full-stack AI-powered e-commerce platform using Next.js, FastAPI, and PostgreSQL with JWT authentication, Razorpay payments, dynamic pricing, and an autonomous GenAI shopping agent that assists users from product discovery to order placement.",
+      technologies: [
+        "Next.js",
+        "Fast Api",
+        "Ai Agent",
+        "LLM",
+        "JWT Auth"
+      ],
+      links: [
+        {
+          type: "GitHub",
+          href: "https://github.com/NikhilMahajn/ecommerce-",
+          icon: <Icons.github className="size-3" />,
+        },
+        {
+          type: "Website",
+          href: "https://ecommerce-delta-bice-74.vercel.app/",
+          icon: <Icons.globe className="size-3" />,
+        }
+      ],
+      image: "/ecommerce-home.png",
+    },
     {
       title: "Banking System - Spring boot + Next.js",
       href: "https://bank-system-fe-seven.vercel.app/",
