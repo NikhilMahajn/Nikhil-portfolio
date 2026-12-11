@@ -59,11 +59,22 @@ jobs:
             echo "skip=false" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Check configured LLM model
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
+        run: node scripts/blog-agent/generate.mjs --check-model
+
       - name: Generate draft from this week's signals
         if: steps.existing.outputs.skip != 'true'
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
           GITHUB_TOKEN: ${{ github.token }}
           BLOG_AGENT_TOPIC: ${{ github.event.inputs.topic || '' }}
         run: node scripts/blog-agent/generate.mjs

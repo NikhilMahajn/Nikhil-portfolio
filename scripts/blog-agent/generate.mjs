@@ -3,7 +3,6 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import matter from "gray-matter";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(SCRIPT_DIR, "../..");
@@ -11,6 +10,12 @@ const CONTENT_DIR = path.join(ROOT, "content");
 const PERSONA_PATH = path.join(SCRIPT_DIR, "persona.md");
 const RESULT_PATH = path.join(ROOT, ".blog-agent-result.json");
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
+const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
+const GROQ_FALLBACK_MODELS = ["openai/gpt-oss-120b", "openai/gpt-oss-20b"];
+const GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models";
+const GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions";
 
 function log(message) {
   console.log(message);
@@ -49,6 +54,222 @@ async function fetchJson(url, headers = {}) {
   }
 
   return response.json();
+}
+
+export async function getGroqModels() {
+  if (!process.env.GROQ_API_KEY) {
+    throw new Error("GROQ_API_KEY is not set.");
+  }
+
+  const data = await fetchJson(GROQ_MODELS_URL, {
+    Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+  });
+
+  return (data.data || [])
+    .map((model) => model.id)
+    .filter((id) => typeof id === "string" && id.length > 0)
+    .sort();
+}
+
+function isGroqChatModel(id) {
+  return !/(whisper|orpheus|tts|guard|safeguard|embedding|moderation)/i.test(
+    id,
+  );
+}
+
+function isGroqModelError(error) {
+  if (error.status === 404 || error.status === 403) {
+    return true;
+  }
+
+  return /model|not found|not supported|permission|access|does not exist|decommission/i.test(
+    error.body || "",
+  );
+}
+
+async function requestGroq(model, prompt) {
+  const response = await fetch(GROQ_CHAT_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are a careful technical writer. Return only valid JSON.",
+        },
+        { role: "user", content: prompt },
+      ],
+      temperature: 0.8,
+      max_tokens: 8192,
+      response_format: { type: "json_object" },
+    }),
+  });
+
+  if (!response.ok) {
+    const body = await response.text();
+    const error = new Error(
+      `Groq request failed (${response.status}) for model "${model}": ${body.slice(0, 500)}`,
+    );
+    error.status = response.status;
+    error.body = body;
+    throw error;
+  }
+
+  const data = await response.json();
+  const text = data.choices?.[0]?.message?.content;
+
+  if (!text) {
+    throw new Error(`Groq returned an empty response for model "${model}"`);
+  }
+
+  return { text, model: `groq/${model}` };
+}
+
+async function checkGroqModel() {
+  if (!process.env.GROQ_API_KEY) {
+    throw new Error("GROQ_API_KEY is not set.");
+  }
+
+  const configured = (process.env.GROQ_MODEL || "").trim();
+  const model = configured || DEFAULT_GROQ_MODEL;
+  const available = await getGroqModels();
+
+  if (!available.includes(model)) {
+    const suggestions = GROQ_FALLBACK_MODELS.filter((id) =>
+      available.includes(id),
+    );
+
+    throw new Error(
+      `Groq model "${model}" is not available to this key. ` +
+        (suggestions.length
+          ? `Use one of: ${suggestions.join(", ")}. `
+          : "") +
+        `Available models: ${available.join(", ") || "none"}`,
+    );
+  }
+
+  // The models endpoint can list models that are blocked by org/project
+  // permissions, so make a tiny real request as well.
+  const response = await fetch(GROQ_CHAT_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model,
+      messages: [{ role: "user", content: "Reply with OK." }],
+      temperature: 0,
+      max_tokens: 8,
+    }),
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `Groq model "${model}" could not be used (${response.status}): ${(
+        await response.text()
+      ).slice(0, 500)}`,
+    );
+  }
+
+  return { provider: "Groq", model };
+}
+
+async function checkGeminiModel() {
+  if (!process.env.GEMINI_API_KEY) {
+    throw new Error("GEMINI_API_KEY is not set.");
+  }
+
+  const configured = (process.env.GEMINI_MODEL || "").trim();
+  const model = configured || DEFAULT_GEMINI_MODEL;
+
+  const response = await fetch(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        contents: [{ role: "user", parts: [{ text: "Reply with OK." }] }],
+        generationConfig: { temperature: 0, maxOutputTokens: 8 },
+      }),
+    },
+  );
+
+  if (!response.ok) {
+    throw new Error(
+      `Gemini model "${model}" could not be used (${response.status}): ${(
+        await response.text()
+      ).slice(0, 500)}`,
+    );
+  }
+
+  return { provider: "Gemini", model };
+}
+
+export async function checkModels() {
+  const checks = [];
+
+  if (process.env.GROQ_API_KEY) {
+    checks.push(["Groq", checkGroqModel]);
+  }
+
+  if (process.env.GEMINI_API_KEY) {
+    checks.push(["Gemini", checkGeminiModel]);
+  }
+
+  if (checks.length === 0) {
+    throw new Error(
+      "No LLM credentials found. Set GEMINI_API_KEY or GROQ_API_KEY as a repository secret.",
+    );
+  }
+
+  const results = [];
+
+  for (const [name, check] of checks) {
+    try {
+      const info = await check();
+      results.push({ ...info, ok: true });
+      log(`✓ ${name} model "${info.model}" is available.`);
+    } catch (error) {
+      results.push({ provider: name, ok: false, error: error.message });
+      console.error(`✗ ${name}: ${error.message}`);
+    }
+  }
+
+  if (!results.some((result) => result.ok)) {
+    throw new Error(
+      "No configured LLM provider passed the model check. Fix the model name or API key shown above.",
+    );
+  }
+
+  if (results.some((result) => !result.ok)) {
+    console.warn(
+      "At least one provider failed, but another usable provider is configured; generation can continue.",
+    );
+  }
+
+  return results;
+}
+
+export async function listGroqModels() {
+  const configured = (process.env.GROQ_MODEL || "").trim();
+  const available = await getGroqModels();
+
+  log(`Groq models available to this key (${available.length}):`);
+  for (const model of available) {
+    log(`- ${model}${model === configured ? " (configured)" : ""}`);
+  }
+
+  if (configured && !available.includes(configured)) {
+    throw new Error(
+      `Configured GROQ_MODEL "${configured}" is not in the list above.`,
+    );
+  }
 }
 
 async function getHackerNewsSignals() {
@@ -140,7 +361,9 @@ export async function collectSignals() {
     .slice(0, 30);
 }
 
-export function getExistingPosts() {
+export async function getExistingPosts() {
+  const { default: matter } = await import("gray-matter");
+
   return fs
     .readdirSync(CONTENT_DIR)
     .filter((file) => file.endsWith(".mdx"))
@@ -339,7 +562,8 @@ function parseJsonResponse(text) {
 }
 
 async function callGemini(prompt) {
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+  const model =
+    (process.env.GEMINI_MODEL || "").trim() || DEFAULT_GEMINI_MODEL;
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(process.env.GEMINI_API_KEY)}`;
 
   const response = await fetch(url, {
@@ -372,45 +596,54 @@ async function callGemini(prompt) {
 }
 
 async function callGroq(prompt) {
-  const model = process.env.GROQ_MODEL || "llama-3.3-70b-versatile";
+  const configured = (process.env.GROQ_MODEL || "").trim();
+  const primary = configured || DEFAULT_GROQ_MODEL;
 
-  const response = await fetch(
-    "https://api.groq.com/openai/v1/chat/completions",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${process.env.GROQ_API_KEY}`,
-      },
-      body: JSON.stringify({
-        model,
-        messages: [
-          {
-            role: "system",
-            content:
-              "You are a careful technical writer. Return only valid JSON.",
-          },
-          { role: "user", content: prompt },
-        ],
-        temperature: 0.8,
-        max_tokens: 8192,
-        response_format: { type: "json_object" },
-      }),
-    },
+  try {
+    return await requestGroq(primary, prompt);
+  } catch (error) {
+    if (!isGroqModelError(error)) {
+      throw error;
+    }
+
+    console.error(
+      `Groq model "${primary}" is unavailable. Trying a supported fallback.`,
+    );
+  }
+
+  let available = [];
+
+  try {
+    available = await getGroqModels();
+  } catch (error) {
+    console.error(`Could not list Groq models: ${error.message}`);
+  }
+
+  const candidates = [
+    ...GROQ_FALLBACK_MODELS,
+    ...available.filter(isGroqChatModel),
+  ]
+    .filter((model, index, list) => list.indexOf(model) === index)
+    .filter((model) => model !== primary)
+    .filter((model) => available.length === 0 || available.includes(model));
+
+  for (const candidate of candidates) {
+    console.warn(`Groq: retrying with "${candidate}".`);
+
+    try {
+      return await requestGroq(candidate, prompt);
+    } catch (error) {
+      console.error(`Groq: "${candidate}" failed: ${error.message}`);
+    }
+  }
+
+  const availableHint = available.length
+    ? `Available models: ${available.join(", ")}`
+    : "Run `node scripts/blog-agent/generate.mjs --list-models` with GROQ_API_KEY set to see the models available to this key.";
+
+  throw new Error(
+    `Groq model "${primary}" is not available to this key. Set the repository variable GROQ_MODEL to a supported chat model, for example "${DEFAULT_GROQ_MODEL}". ${availableHint}`,
   );
-
-  if (!response.ok) {
-    throw new Error(`Groq request failed: ${(await response.text()).slice(0, 300)}`);
-  }
-
-  const data = await response.json();
-  const text = data.choices?.[0]?.message?.content;
-
-  if (!text) {
-    throw new Error("Groq returned an empty response");
-  }
-
-  return { text, model: `groq/${model}` };
 }
 
 async function callLLM(prompt) {
@@ -481,10 +714,23 @@ export function writeDraft(draft) {
 }
 
 async function main() {
+  const checkOnly = process.argv.includes("--check-model");
+  const listModelsOnly = process.argv.includes("--list-models");
   const collectOnly = process.argv.includes("--collect-only");
   const dryRun = process.argv.includes("--dry-run");
+
+  if (listModelsOnly) {
+    await listGroqModels();
+    return;
+  }
+
+  if (checkOnly) {
+    await checkModels();
+    return;
+  }
+
   const persona = fs.readFileSync(PERSONA_PATH, "utf8");
-  const posts = getExistingPosts();
+  const posts = await getExistingPosts();
   const signals = await collectSignals();
 
   log(

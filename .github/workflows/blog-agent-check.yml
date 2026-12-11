@@ -1,0 +1,43 @@
+name: Check blog agent model
+
+on:
+  workflow_dispatch:
+    inputs:
+      list_models:
+        description: "List Groq models available to the API key instead of running the full check"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: List Groq models
+        if: inputs.list_models
+        env:
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
+        run: node scripts/blog-agent/generate.mjs --list-models
+
+      - name: Check configured LLM models
+        if: ${{ !inputs.list_models }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          GEMINI_MODEL: ${{ vars.GEMINI_MODEL }}
+          GROQ_MODEL: ${{ vars.GROQ_MODEL }}
+        run: node scripts/blog-agent/generate.mjs --check-model
