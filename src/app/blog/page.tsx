@@ -1,10 +1,39 @@
 import BlurFade from "@/components/magicui/blur-fade";
 import { getBlogPosts } from "@/data/blog";
+import { DATA } from "@/data/resume";
+import type { Metadata } from "next";
 import Link from "next/link";
 
-export const metadata = {
+const description =
+  "Technical writing on backend development, AI, and software engineering by Nikhil Mahajan.";
+
+export const metadata: Metadata = {
   title: "Blog",
-  description: "My thoughts on software development, life, and more.",
+  description,
+  alternates: {
+    canonical: "/blog",
+  },
+  openGraph: {
+    title: `Blog | ${DATA.name}`,
+    description,
+    url: `${DATA.url}/blog`,
+    siteName: `${DATA.name} Portfolio`,
+    type: "website",
+    images: [
+      {
+        url: `/og?title=${encodeURIComponent("Blog")}`,
+        width: 1200,
+        height: 630,
+        alt: `${DATA.name} Blog`,
+      },
+    ],
+  },
+  twitter: {
+    card: "summary_large_image",
+    title: `Blog | ${DATA.name}`,
+    description,
+    images: [`/og?title=${encodeURIComponent("Blog")}`],
+  },
 };
 
 const BLUR_FADE_DELAY = 0.04;

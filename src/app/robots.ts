@@ -1,4 +1,7 @@
+import { DATA } from "@/data/resume";
 import { MetadataRoute } from "next";
+
+const baseUrl = DATA.url.replace(/\/$/, "");
 
 export default function robots(): MetadataRoute.Robots {
   return {
@@ -8,6 +11,7 @@ export default function robots(): MetadataRoute.Robots {
         allow: "/",
       },
     ],
-    sitemap: "https://nikhilmahajan.vercel.app/sitemap.xml",
+    sitemap: `${baseUrl}/sitemap.xml`,
+    host: baseUrl,
   };
 }

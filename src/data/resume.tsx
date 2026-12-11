@@ -5,40 +5,46 @@ import { HomeIcon, NotebookIcon } from "lucide-react";
 
 export const DATA = {
   name: "Nikhil Mahajan",
-  initials: "Pro",
+  initials: "NM",
   url: "https://nikhilmahajan.vercel.app/",
-  location: "Pune, India",
+  location: "Pune, Maharashtra",
   locationLink: "https://www.google.com/maps/place/pune",
   description:
-    "Software Developer | Full Stack Python Engineer | Student ",
-  summary: `I’m Nikhil Mahajan, a Python Full Stack Developer with hands-on experience building scalable backend systems, RESTful APIs, and modern web applications. I work primarily with Python, Django, Django REST Framework, Flask, FastAPI, PostgreSQL, and AWS, with experience in serverless architectures using AWS Lambda and asynchronous workflows with SQS.
+    "Software Developer | Backend Developer",
+  summary: `Software Developer Intern with hands-on experience building scalable backend APIs using AWS Lambda and Django REST Framework. Skilled in Python, cloud architecture, and database optimization, and seeking to leverage these technical skills in a full-time Backend Developer role.
 
-  Through my internship experience at Banao Technologies, I’ve contributed to production-level projects, focusing on clean architecture, API performance, database optimization, reliability, and collaborative development.
+  Through my internship at Banao Technologies, I contributed to production-level projects with a focus on clean architecture, API performance, database optimization, reliability, and collaborative development.
 
-  I also enjoy building intelligent, real-world applications that combine software engineering with AI and machine learning. My projects include a multi-agent AI resume screening platform and a stock price forecasting application featuring machine learning models and interactive Plotly visualizations.
+  I also enjoy building intelligent, real-world applications that combine software engineering with AI and machine learning. My projects include an autonomous GenAI shopping agent, an AI-powered course generator, a multi-agent AI resume screening platform, and a stock price forecasting application.
 
-  Beyond development, I actively strengthen my problem-solving skills through competitive programming, technical writing, hackathons, and continuous learning. I’m particularly interested in Backend, Full Stack, and AI-powered application development, with a focus on creating scalable, efficient, and user-friendly software solutions.`,
+  Beyond development, I actively strengthen my problem-solving skills through competitive programming, technical writing, hackathons, and continuous learning.`,
 
   avatarUrl: "https://i.ibb.co/kg5nDrLR/linkdin-Profile.png",
   skills: [
-    "Java",
     "Python",
+    "Java",
+    "C/C++",
     "JavaScript",
-    "C++",
-    "React.js",
-    "Django",
+    "TypeScript",
+    "Django REST Framework",
     "Flask",
-    "MongoDB",
-    "MySQL",
-    "PostgreSQL",
+    "FastAPI",
+    "Serverless Framework",
+    "Node.js",
+    "React.js",
     "Tailwind CSS",
-    "Material UI",
-    "Git",
     "Docker",
-    "Redis",
-    "Servless Framework",
-    "GenAI",
-    "Agentic AI"
+    "Git",
+    "GitHub",
+    "Postman",
+    "GraphQL",
+    "PostgreSQL",
+    "MySQL",
+    "MongoDB",
+    "AWS",
+    "AWS Lambda",
+    "AWS SQS",
+    "Serverless Architecture"
   ],
   codingProfiles:[
     {
@@ -91,7 +97,7 @@ export const DATA = {
       },
       Resume: {
         name: "Resume",
-        url: "./resume.pdf",
+        url: "/resume.pdf",
         icon: Icons.googleDrive,
         navbar: true,
       },
@@ -123,16 +129,16 @@ export const DATA = {
   },
   work: [
     {
-      company: "Banao Techologies",
+      company: "Banao Technologies",
       href: "https://banao.tech/",
       badges: [],
       location: "Remote",
-      title: "SDE Intern",
+      title: "Software Developer Intern",
       logoUrl: "/banao_logo.jpeg",
       start: "Apr 2025",
       end: "Oct 2025",
       description:
-        "At Banao Technologies, I worked as a Software Developer Intern where I designed and deployed scalable backend APIs using the Serverless Framework and AWS Lambda. I contributed to two live production projects, integrating AWS SQS for asynchronous task handling and boosting workflow efficiency by 40%. I leveraged SQLAlchemy to build efficient data models and managed complex queries on PostgreSQL. My role also involved collaborating closely with frontend and design teams to deliver high-performance, maintainable backend solutions aligned with product goals.",
+        "Designed and deployed scalable backend APIs using the Serverless Framework and AWS Lambda across 2+ production projects. Integrated AWS Lambda and SQS to automate asynchronous workflows, improving task dispatch efficiency by 15%. Used SQLAlchemy ORM to build scalable data models and handle complex queries across PostgreSQL and NoSQL databases, and collaborated with design and frontend teams to deliver high-performance, maintainable backend systems.",
     },
     {
       company: "Heuristic Technopark",
@@ -149,10 +155,10 @@ export const DATA = {
   ],
   education: [
     {
-      school: "Savitribai Phule Pune University",
-      href: "https://unipune.ac.in",
-      degree: "B.E in Information Technology",
-      logoUrl: "./sppu.png",
+      school: "Zeal College of Engineering",
+      href: "https://www.zeal.edu.in/",
+      degree: "B.E. in Information Technology; GPA: 8.8/10",
+      logoUrl: "/sppu.png",
       start: "2024",
       end: "2027",
     },
@@ -168,18 +174,19 @@ export const DATA = {
   projects: [
     
     {
-      title: "Shopping Assistent Agent E-commerce Platform",
+      title: "Shopping Assistant Agent - E-commerce Platform",
       href: "https://ecommerce-delta-bice-74.vercel.app/",
       dates: "Mar 2026",
       active: true,
      description:
-  "Built a full-stack AI-powered e-commerce platform using Next.js, FastAPI, and PostgreSQL with JWT authentication, Razorpay payments, dynamic pricing, and an autonomous GenAI shopping agent that assists users from product discovery to order placement.",
+  "Built a full-stack e-commerce platform with product catalog, cart, JWT-based authentication, and secure checkout via Razorpay. Designed and integrated an autonomous GenAI shopping agent that guides users from product discovery through order placement using natural language. Implemented a dynamic pricing engine that adjusts costs based on real-time demand and purchase history, increasing conversion rate by 20%, and architected scalable REST APIs with optimized database queries to improve response times under concurrent load.",
       technologies: [
         "Next.js",
-        "Fast Api",
-        "Ai Agent",
-        "LLM",
-        "JWT Auth"
+        "FastAPI",
+        "PostgreSQL",
+        "Razorpay",
+        "GenAI",
+        "JWT"
       ],
       links: [
         {
@@ -224,18 +231,19 @@ export const DATA = {
       image: "/bank_dashboard.png",
     },
     {
-      title: "LearnLabs - AI Course Website",
+      title: "LearnLabs - AI Course Generator Web App",
       href: "https://learn-labs-fe.vercel.app/",
-      dates: "Dec 2025",
+      dates: "Oct 2025",
       active: true,
      description:
-  "LearnLabs is an AI-driven learning platform that generates personalized courses, tutorials, and developer roadmaps based on any topic or technology. Users can search for subjects like React, Python, CSS, Node.js, or complete learning paths such as Frontend and Backend Development. The platform delivers structured lessons, beginner-friendly explanations, and step-by-step roadmaps to help learners build tech skills efficiently.",
+  "Built a full-stack AI-powered learning platform using React and FastAPI with JWT-based authentication, securing user sessions and APIs. Implemented LLM-driven course and roadmap generation using the Groq API, dynamically creating structured syllabi, lesson flows, and learning paths in real time. Improved frontend-backend communication, reducing API response latency by 12%.",
       technologies: [
         "React",
-        "Fast API (Python)",
-        "LangChain",
+        "FastAPI",
+        "JWT",
         "Groq API",
-        "PostgresSQL",
+        "LLMs",
+        "PostgreSQL",
         "Redis"
       ],
       links: [
@@ -340,6 +348,16 @@ export const DATA = {
     },
     ],
   hackathons: [
+    {
+      title: "IIT Guwahati Data Science Hackathon 2025",
+      dates: "2025",
+      location: "IIT Guwahati",
+      description:
+        "Participated in IIT Guwahati's 2025 Data Science Hackathon, solving real-world data challenges.",
+      image: "",
+      mlh: "",
+      links: [],
+    },
     {
       title: "Intra-College Hackathon 2024",
       dates: "March 2024",

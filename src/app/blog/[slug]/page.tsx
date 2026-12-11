@@ -18,6 +18,9 @@ export async function generateMetadata({
   };
 }): Promise<Metadata | undefined> {
   let post = await getPost(params.slug);
+  if (!post) {
+    return undefined;
+  }
 
   let {
     title,
@@ -25,20 +28,36 @@ export async function generateMetadata({
     summary: description,
     image,
   } = post.metadata;
-  let ogImage = image ? `${DATA.url}${image}` : `${DATA.url}/og?title=${title}`;
+
+  const baseUrl = DATA.url.replace(/\/$/, "");
+  const canonical = `${baseUrl}/blog/${post.slug}`;
+  const ogImage =
+    image && !/\.svg($|\?)/i.test(image)
+      ? new URL(image, baseUrl).toString()
+      : `${baseUrl}/og?title=${encodeURIComponent(title)}`;
 
   return {
     title,
     description,
+    alternates: {
+      canonical,
+    },
+    authors: [{ name: DATA.name, url: DATA.url }],
+    keywords: [title, "Nikhil Mahajan", "backend development", "software engineering"],
     openGraph: {
       title,
       description,
       type: "article",
       publishedTime,
-      url: `${DATA.url}/blog/${post.slug}`,
+      url: canonical,
+      siteName: `${DATA.name} Portfolio`,
+      locale: "en_US",
       images: [
         {
           url: ogImage,
+          width: 1200,
+          height: 630,
+          alt: title,
         },
       ],
     },
@@ -64,6 +83,13 @@ export default async function Blog({
     notFound();
   }
 
+  const baseUrl = DATA.url.replace(/\/$/, "");
+  const canonical = `${baseUrl}/blog/${post.slug}`;
+  const ogImage =
+    post.metadata.image && !/\.svg($|\?)/i.test(post.metadata.image)
+      ? new URL(post.metadata.image, baseUrl).toString()
+      : `${baseUrl}/og?title=${encodeURIComponent(post.metadata.title)}`;
+
   return (
     <section id="blog">
       <script
@@ -77,13 +103,21 @@ export default async function Blog({
             datePublished: post.metadata.publishedAt,
             dateModified: post.metadata.publishedAt,
             description: post.metadata.summary,
-            image: post.metadata.image
-              ? `${DATA.url}${post.metadata.image}`
-              : `${DATA.url}/og?title=${post.metadata.title}`,
-            url: `${DATA.url}/blog/${post.slug}`,
+            image: ogImage,
+            url: canonical,
+            mainEntityOfPage: {
+              "@type": "WebPage",
+              "@id": canonical,
+            },
             author: {
               "@type": "Person",
               name: DATA.name,
+              url: DATA.url,
+            },
+            publisher: {
+              "@type": "Person",
+              name: DATA.name,
+              url: DATA.url,
             },
           }),
         }}
