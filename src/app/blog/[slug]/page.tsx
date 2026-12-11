@@ -1,9 +1,17 @@
+import CopyLinkButton from "@/components/blog/copy-link";
+import ReadingProgress from "@/components/blog/reading-progress";
+import TableOfContents from "@/components/blog/toc";
 import { getBlogPosts, getPost } from "@/data/blog";
 import { DATA } from "@/data/resume";
-import { formatDate } from "@/lib/utils";
+import {
+  addHeadingIds,
+  formatPostDate,
+  getReadingTime,
+} from "@/lib/blog";
+import { ArrowLeft, ArrowRight, Clock3 } from "lucide-react";
 import type { Metadata } from "next";
+import Link from "next/link";
 import { notFound } from "next/navigation";
-import { Suspense } from "react";
 
 export async function generateStaticParams() {
   const posts = await getBlogPosts();
@@ -43,7 +51,12 @@ export async function generateMetadata({
       canonical,
     },
     authors: [{ name: DATA.name, url: DATA.url }],
-    keywords: [title, "Nikhil Mahajan", "backend development", "software engineering"],
+    keywords: [
+      title,
+      "Nikhil Mahajan",
+      "backend development",
+      "software engineering",
+    ],
     openGraph: {
       title,
       description,
@@ -77,11 +90,24 @@ export default async function Blog({
     slug: string;
   };
 }) {
-  let post = await getPost(params.slug);
+  const post = await getPost(params.slug);
 
   if (!post) {
     notFound();
   }
+
+  const posts = (await getBlogPosts()).sort(
+    (a, b) =>
+      new Date(b.metadata.publishedAt).getTime() -
+      new Date(a.metadata.publishedAt).getTime(),
+  );
+  const index = posts.findIndex((entry) => entry.slug === post.slug);
+  const newerPost = index > 0 ? posts[index - 1] : undefined;
+  const olderPost =
+    index >= 0 && index < posts.length - 1 ? posts[index + 1] : undefined;
+
+  const { html, headings } = addHeadingIds(post.source);
+  const readingTime = getReadingTime(post.source);
 
   const baseUrl = DATA.url.replace(/\/$/, "");
   const canonical = `${baseUrl}/blog/${post.slug}`;
@@ -92,6 +118,7 @@ export default async function Blog({
 
   return (
     <section id="blog">
+      <ReadingProgress />
       <script
         type="application/ld+json"
         suppressHydrationWarning
@@ -105,6 +132,7 @@ export default async function Blog({
             description: post.metadata.summary,
             image: ogImage,
             url: canonical,
+            timeRequired: `PT${readingTime}M`,
             mainEntityOfPage: {
               "@type": "WebPage",
               "@id": canonical,
@@ -122,20 +150,90 @@ export default async function Blog({
           }),
         }}
       />
-      <h1 className="title font-medium text-2xl tracking-tighter max-w-[650px]">
-        {post.metadata.title}
-      </h1>
-      <div className="flex justify-between items-center mt-2 mb-8 text-sm max-w-[650px]">
-        <Suspense fallback={<p className="h-5" />}>
-          <p className="text-sm text-neutral-600 dark:text-neutral-400">
-            {formatDate(post.metadata.publishedAt)}
+
+      <article>
+        <header className="mb-8">
+          <Link
+            href="/blog"
+            className="group inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground"
+          >
+            <ArrowLeft className="size-4 transition-transform group-hover:-translate-x-0.5" />
+            All posts
+          </Link>
+
+          <h1 className="mt-6 text-balance text-3xl font-medium leading-tight tracking-tight sm:text-4xl">
+            {post.metadata.title}
+          </h1>
+
+          <p className="mt-4 text-base leading-relaxed text-muted-foreground">
+            {post.metadata.summary}
           </p>
-        </Suspense>
-      </div>
-      <article
-        className="prose dark:prose-invert"
-        dangerouslySetInnerHTML={{ __html: post.source }}
-      ></article>
+
+          <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+            <time dateTime={post.metadata.publishedAt}>
+              {formatPostDate(post.metadata.publishedAt)}
+            </time>
+            <span aria-hidden="true">·</span>
+            <span className="inline-flex items-center gap-1">
+              <Clock3 className="size-3.5" />
+              {readingTime} min read
+            </span>
+          </div>
+        </header>
+
+        <TableOfContents headings={headings} />
+
+        <div
+          className="blog-prose prose prose-neutral max-w-none dark:prose-invert"
+          dangerouslySetInnerHTML={{ __html: html }}
+        />
+
+        <footer className="mt-12">
+          <div className="flex flex-col gap-4 border-t border-border pt-6 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-sm text-muted-foreground">
+              Thanks for reading. If something here helped, pass it along.
+            </p>
+            <CopyLinkButton url={canonical} />
+          </div>
+
+          {olderPost || newerPost ? (
+            <nav
+              aria-label="More posts"
+              className="mt-10 grid gap-3 sm:grid-cols-2"
+            >
+              {olderPost ? (
+                <Link
+                  href={`/blog/${olderPost.slug}`}
+                  className="group flex flex-col rounded-lg border border-border p-4 transition-colors hover:border-foreground/20 hover:bg-accent/30"
+                >
+                  <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                    <ArrowLeft className="size-3.5 transition-transform group-hover:-translate-x-0.5" />
+                    Older post
+                  </span>
+                  <span className="mt-1.5 text-sm font-medium leading-snug">
+                    {olderPost.metadata.title}
+                  </span>
+                </Link>
+              ) : null}
+
+              {newerPost ? (
+                <Link
+                  href={`/blog/${newerPost.slug}`}
+                  className="group flex flex-col rounded-lg border border-border p-4 transition-colors hover:border-foreground/20 hover:bg-accent/30 sm:col-start-2 sm:items-end sm:text-right"
+                >
+                  <span className="inline-flex items-center justify-end gap-1 text-xs text-muted-foreground">
+                    Newer post
+                    <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
+                  </span>
+                  <span className="mt-1.5 text-sm font-medium leading-snug">
+                    {newerPost.metadata.title}
+                  </span>
+                </Link>
+              ) : null}
+            </nav>
+          ) : null}
+        </footer>
+      </article>
     </section>
   );
 }

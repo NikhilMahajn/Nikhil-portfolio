@@ -100,13 +100,11 @@
     color: var(--shiki-light);
     background-color: var(--shiki-light-bg);
   }
-   
-  @media (prefers-color-scheme: dark) {
-    code[data-theme*=" "],
-    code[data-theme*=" "] span {
-      color: var(--shiki-dark);
-      background-color: var(--shiki-dark-bg);
-    }
+
+  .dark code[data-theme*=" "],
+  .dark code[data-theme*=" "] span {
+    color: var(--shiki-dark);
+    background-color: var(--shiki-dark-bg);
   }
   
   code[data-line-numbers] {
@@ -141,4 +139,65 @@ code[data-line-numbers-max-digits="2"] > [data-line]::before {
  
 code[data-line-numbers-max-digits="3"] > [data-line]::before {
   width: 3rem;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
+
+@layer components {
+  .blog-prose :is(h2, h3, h4) {
+    @apply scroll-mt-24 font-medium tracking-tight;
+  }
+
+  .blog-prose a {
+    @apply font-normal text-foreground underline decoration-muted-foreground/50 underline-offset-4;
+  }
+
+  .blog-prose a:hover {
+    @apply decoration-foreground;
+  }
+
+  .blog-prose blockquote {
+    @apply border-l-border font-normal not-italic text-muted-foreground;
+  }
+
+  .blog-prose :not(pre) > code {
+    @apply rounded-md bg-muted px-1.5 py-0.5 text-[0.9em] font-normal text-foreground;
+  }
+
+  .blog-prose :not(pre) > code::before,
+  .blog-prose :not(pre) > code::after {
+    content: none;
+  }
+
+  .blog-prose figure[data-rehype-pretty-code-figure] {
+    @apply my-6 overflow-hidden rounded-lg border border-border bg-muted/40;
+  }
+
+  .blog-prose figure[data-rehype-pretty-code-figure] pre {
+    @apply my-0 overflow-x-auto py-4;
+  }
+
+  .blog-prose figure[data-rehype-pretty-code-figure] code {
+    @apply bg-transparent p-0 text-sm;
+  }
+
+  .blog-prose figure[data-rehype-pretty-code-figure] [data-line] {
+    @apply px-4;
+  }
+
+  .blog-prose hr {
+    @apply border-border;
+  }
+
+  .blog-prose img {
+    @apply rounded-lg border border-border;
+  }
+
+  .blog-prose table {
+    @apply text-sm;
+  }
 }
