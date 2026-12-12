@@ -117,7 +117,7 @@ export default async function Blog({
       : `${baseUrl}/og?title=${encodeURIComponent(post.metadata.title)}`;
 
   return (
-    <section id="blog">
+    <section id="blog" className="mx-auto w-full max-w-3xl">
       <ReadingProgress />
       <script
         type="application/ld+json"
@@ -152,7 +152,7 @@ export default async function Blog({
       />
 
       <article>
-        <header className="mb-8">
+        <header className="mb-10 border-b border-border pb-8">
           <Link
             href="/blog"
             className="group inline-flex items-center gap-1.5 text-sm text-muted-foreground transition-colors hover:text-foreground"
@@ -161,15 +161,15 @@ export default async function Blog({
             All posts
           </Link>
 
-          <h1 className="mt-6 text-balance text-3xl font-medium leading-tight tracking-tight sm:text-4xl">
+          <h1 className="mt-6 text-pretty text-3xl font-semibold leading-[1.15] tracking-tight sm:text-[2.5rem]">
             {post.metadata.title}
           </h1>
 
-          <p className="mt-4 text-base leading-relaxed text-muted-foreground">
+          <p className="mt-5 text-pretty text-lg leading-relaxed text-muted-foreground">
             {post.metadata.summary}
           </p>
 
-          <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          <div className="mt-6 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium uppercase tracking-widest text-muted-foreground">
             <time dateTime={post.metadata.publishedAt}>
               {formatPostDate(post.metadata.publishedAt)}
             </time>
@@ -188,7 +188,7 @@ export default async function Blog({
           dangerouslySetInnerHTML={{ __html: html }}
         />
 
-        <footer className="mt-12">
+        <footer className="mt-14">
           <div className="flex flex-col gap-4 border-t border-border pt-6 sm:flex-row sm:items-center sm:justify-between">
             <p className="text-sm text-muted-foreground">
               Thanks for reading. If something here helped, pass it along.

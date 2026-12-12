@@ -63,28 +63,31 @@ export default function TableOfContents({
   return (
     <nav
       aria-label="On this page"
-      className="mb-10 rounded-xl border border-border bg-muted/30 px-4 py-4 sm:px-5"
+      className="mb-10 rounded-xl border border-border/70 bg-muted/30 px-5 py-4"
     >
       <p className="text-[11px] font-medium uppercase tracking-widest text-muted-foreground">
         On this page
       </p>
-      <ul className="mt-3 space-y-1.5">
+      <ul className="mt-3.5 space-y-0.5 border-l border-border">
         {headings.map((heading) => {
           const isActive = activeId === heading.id;
 
           return (
             <li
               key={heading.id}
-              className={cn("text-sm leading-snug", heading.level === 3 && "pl-4")}
+              className={cn(
+                "text-sm leading-snug",
+                heading.level === 3 && "pl-3",
+              )}
             >
               <a
                 href={`#${heading.id}`}
                 aria-current={isActive ? "location" : undefined}
                 className={cn(
-                  "inline-flex border-l-2 py-0.5 pl-3 transition-colors",
+                  "-ml-px block border-l-2 py-1 pl-3 transition-colors",
                   isActive
                     ? "border-foreground font-medium text-foreground"
-                    : "border-transparent text-muted-foreground hover:text-foreground",
+                    : "border-transparent text-muted-foreground hover:border-border hover:text-foreground",
                 )}
               >
                 {heading.text}

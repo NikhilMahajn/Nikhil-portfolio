@@ -16,7 +16,7 @@ const BLUR_FADE_DELAY = 0.04;
 
 export default function Page() {
   return (
-    <main className="flex flex-col min-h-[100dvh] space-y-10">
+    <main className="mx-auto flex w-full max-w-2xl flex-col min-h-[100dvh] space-y-10">
       <Analytics/>
       <SpeedInsights/>
       <section id="hero">

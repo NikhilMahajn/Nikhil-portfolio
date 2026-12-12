@@ -50,7 +50,7 @@ export default async function BlogPage() {
   const [featured, ...rest] = posts;
 
   return (
-    <section>
+    <section className="mx-auto w-full max-w-2xl">
       <BlurFade delay={BLUR_FADE_DELAY}>
         <header className="mb-10">
           <div className="flex items-baseline justify-between gap-4">
