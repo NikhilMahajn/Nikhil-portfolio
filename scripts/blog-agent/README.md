@@ -1,10 +1,10 @@
 # Automated blog agent
 
-The workflow at `.github/workflows/blog-agent.yml` writes a draft blog post three times per week and opens a pull request for review. It never merges or publishes directly.
+The workflow at `.github/workflows/blog-agent.yml` writes a draft blog post every day and opens a pull request for review. It never merges or publishes directly.
 
 ## What it does
 
-1. Runs Monday, Wednesday, and Friday at **02:30 UTC (08:00 IST)**.
+1. Runs daily at **02:30 UTC (08:00 IST)**.
 2. Collects this week's developer signals from free, keyless APIs:
    - Hacker News (Algolia search: stories from the last 7 days with 50+ points)
    - GitHub Search (repositories created in the last 7 days with 25+ stars)

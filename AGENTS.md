@@ -40,7 +40,7 @@ There is no test suite. Don't invent test commands; verify with lint + typecheck
 
 ## Automated blog agent
 
-- `.github/workflows/blog-agent.yml` runs Mon/Wed/Fri at 02:30 UTC and via manual dispatch. It opens a PR; it never merges or publishes directly.
+- `.github/workflows/blog-agent.yml` runs daily at 02:30 UTC and via manual dispatch. It opens a PR; it never merges or publishes directly.
 - `scripts/blog-agent/generate.mjs` fetches fresh signals from Hacker News, GitHub Search, and DEV Community, asks Gemini or Groq for a post, validates it, and writes `content/YYYY-MM-DD-slug.mdx`.
 - Requires repository secret `GEMINI_API_KEY` or `GROQ_API_KEY`; see `scripts/blog-agent/README.md` for setup and repo permission requirements.
 - The workflow runs `pnpm build` before pushing, so a draft PR is only created when the generated post builds.
