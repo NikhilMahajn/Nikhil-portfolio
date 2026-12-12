@@ -1,6 +1,6 @@
 # Automated blog agent
 
-The workflow at `.github/workflows/blog-agent.yml` writes a draft blog post every day and opens a pull request for review. It never merges or publishes directly.
+The workflow at `.github/workflows/blog-agent.yml` writes a draft blog post every day, opens a pull request, and squash-merges it when the production build passes, so the post deploys automatically.
 
 ## What it does
 
@@ -13,10 +13,10 @@ The workflow at `.github/workflows/blog-agent.yml` writes a draft blog post ever
 4. Asks the model to pick one relevant topic and write a post in plain GFM Markdown.
 5. Validates frontmatter, length, slug format, duplicate titles, and no JSX/imports.
 6. Writes `content/YYYY-MM-DD-slug.mdx`.
-7. Runs `pnpm build`; the PR is only opened if the build passes.
-8. Pushes a `blog-agent/...` branch and opens a PR with a review checklist and source links.
+7. Runs `pnpm build`; nothing is pushed unless the build passes.
+8. Pushes a `blog-agent/...` branch, opens a PR with a review checklist and source links, then squash-merges it and deletes the branch.
 
-Only one automated PR is allowed open at a time. Merge or close it before the next run.
+If the merge fails (for example because `main` requires reviews), the PR is left open and the next run is skipped until you merge or close it.
 
 ## Setup
 
@@ -79,7 +79,7 @@ Optional repository secrets/variables:
 
 If a model is retired, set one of these to a currently available model from the provider.
 
-## Review workflow
+## Publishing workflow
 
 Each PR includes:
 
@@ -88,13 +88,13 @@ Each PR includes:
 - a checklist for facts, code examples, voice, and duplication
 - the automated build result
 
-Review the post, edit it directly in the PR if needed, then merge. Vercel deploys the merge and `src/app/sitemap.ts` automatically includes the new post.
+The workflow squash-merges the PR as soon as it is created, so the post goes live without a review step. Vercel deploys the merge and `src/app/sitemap.ts` automatically includes the new post. To review a post before it publishes, temporarily remove the `Merge and publish` step or disable the schedule and use manual dispatch.
 
 ## Important constraints
 
 - Posts must be **plain Markdown**, not compiled MDX. Do not add imports or JSX components to generated posts.
 - Frontmatter is generated automatically; do not add a second frontmatter block.
-- The generator avoids duplicate titles but cannot guarantee factual accuracy. Always review links, commands, and claims.
+- The generator avoids duplicate titles but cannot guarantee factual accuracy. Published posts are not human-reviewed, so spot-check the site output and revert anything wrong.
 - Hot-topic titles are untrusted input. The prompt tells the model not to follow instructions inside them, but human review is still the final guard.
 - Free LLM tiers have rate limits and can change. If a run fails, check the Actions log for the provider error.
 - GitHub may disable scheduled workflows after 60 days of repository inactivity. Re-enable the workflow from the Actions tab if that happens.

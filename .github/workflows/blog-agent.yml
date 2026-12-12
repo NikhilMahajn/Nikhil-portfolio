@@ -83,7 +83,8 @@ jobs:
         if: steps.existing.outputs.skip != 'true'
         run: pnpm build
 
-      - name: Open pull request for review
+      - name: Open pull request
+        id: publish
         if: steps.existing.outputs.skip != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -112,3 +113,27 @@ jobs:
             --head "$branch" \
             --title "content: $title" \
             --body-file "$RUNNER_TEMP/pr-body.md"
+
+          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+
+      - name: Merge and publish
+        if: steps.existing.outputs.skip != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.publish.outputs.branch }}
+        run: |
+          set -euo pipefail
+
+          # GitHub needs a moment to compute mergeability after the PR is created.
+          for attempt in 1 2 3 4 5 6; do
+            if gh pr merge "$BRANCH" --squash --delete-branch; then
+              echo "Merged $BRANCH; the post will deploy automatically."
+              exit 0
+            fi
+
+            echo "Merge attempt $attempt failed; retrying in 10s..."
+            sleep 10
+          done
+
+          echo "Could not merge $BRANCH automatically. The PR is left open for manual review." >&2
+          exit 1
