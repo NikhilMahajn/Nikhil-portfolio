@@ -18,7 +18,7 @@ There is no test suite. Don't invent test commands; verify with lint + typecheck
 - `src/data/resume.tsx` is the single source of truth for the homepage, site metadata, and chatbot. Update `DATA` here rather than hardcoding content in components. It is exported `as const`, so inferred types are narrow/readonly.
 - `public/resume.pdf` is the live resume linked from `contact.social.Resume` and listed in `src/app/sitemap.ts`. Keep it in sync with `DATA`. `public/backend_resume.pdf` is an unused older copy (formerly referenced by the sitemap).
 - Resume link must stay root-relative (`/resume.pdf`), because the link also renders on `/blog/*`; `./resume.pdf` breaks outside the homepage.
-- Blog posts are `content/*.mdx`; filename is the slug. Required frontmatter: `title`, `publishedAt`, `summary`; optional `image`. `src/data/blog.ts` reads `content/` from `process.cwd()` at build time, so run commands from the repo root. Posts are sorted by `publishedAt` descending.
+- Blog posts are `content/*.mdx`, named `YYYY-MM-DD-slug.mdx`; the URL slug is the filename with the date prefix stripped (`/blog/<slug>`). Required frontmatter: `title`, `publishedAt`, `summary`; optional `image`. `src/data/blog.ts` reads `content/` from `process.cwd()` at build time, so run commands from the repo root. Posts are sorted by `publishedAt` descending. Old dated URLs redirect to the new slug via `next.config.mjs`.
 - Images referenced by `DATA` live in `public/` and use root-relative paths (e.g. `/learnlabs.png`).
 
 ## Architecture notes

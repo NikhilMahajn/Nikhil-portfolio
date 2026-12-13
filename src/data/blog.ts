@@ -19,6 +19,19 @@ function getMDXFiles(dir: string) {
   return fs.readdirSync(dir).filter((file) => path.extname(file) === ".mdx");
 }
 
+// Files are named `YYYY-MM-DD-slug.mdx`, but the date is not part of the URL.
+const DATE_PREFIX = /^\d{4}-\d{2}-\d{2}-/;
+
+function fileToSlug(file: string) {
+  return path
+    .basename(file, path.extname(file))
+    .replace(DATE_PREFIX, "");
+}
+
+function findPostFile(slug: string, dir = path.join(process.cwd(), "content")) {
+  return getMDXFiles(dir).find((file) => fileToSlug(file) === slug) ?? null;
+}
+
 export async function markdownToHTML(markdown: string) {
   const p = await unified()
     .use(remarkParse)
@@ -39,10 +52,11 @@ export async function markdownToHTML(markdown: string) {
 }
 
 export async function getPost(slug: string) {
-  const filePath = path.join("content", `${slug}.mdx`);
-  if (!fs.existsSync(filePath)) {
+  const fileName = findPostFile(slug);
+  if (!fileName) {
     return null;
   }
+  const filePath = path.join(process.cwd(), "content", fileName);
   let source = fs.readFileSync(filePath, "utf-8");
   const { content: rawContent, data: metadata } = matter(source);
   const content = await markdownToHTML(rawContent);
@@ -57,7 +71,7 @@ async function getAllPosts(dir: string) {
   let mdxFiles = getMDXFiles(dir);
   const posts = await Promise.all(
     mdxFiles.map(async (file) => {
-      let slug = path.basename(file, path.extname(file));
+      let slug = fileToSlug(file);
       let post = await getPost(slug);
       if (!post) {
         return null;
