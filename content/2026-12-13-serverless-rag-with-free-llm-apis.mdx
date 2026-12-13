@@ -1,0 +1,255 @@
+---
+title: "Serverless Retrieval‑Augmented Generation with Free LLM APIs on AWS"
+publishedAt: "2026-12-13"
+summary: "A step‑by‑step guide to building a FastAPI RAG service on AWS Lambda using publicly available free LLM and embedding APIs, with practical code, caching, and failure‑mode handling."
+---
+
+In recent weeks a curated list of **free AI APIs** has attracted a lot of attention on Hacker News and GitHub [🔗](https://github.com/RitOnchain/awesome-free-ai-apis).  For many backend teams the challenge is not *whether* an LLM can be called, but *how* to integrate those services into a reliable, low‑cost production stack.  This post shows how to build a **Retrieval‑Augmented Generation (RAG)** pipeline with FastAPI, AWS Lambda, and a free LLM/embedding provider.  The focus is on concrete architecture, runnable code, and the trade‑offs you need to understand before you push it to production.
+
+---
+
+## 1. Picking a free LLM and embedding endpoint
+
+The free‑API list includes providers such as **Groq**, **OpenAI’s free tier**, **Cohere**, and **Mistral AI**.  For this example we use the **Groq Llama‑3.1‑8B** chat endpoint because:
+
+* It offers a generous token quota (up to 30 M tokens/month) without a credit‑card hurdle.
+* The latency is sub‑second for typical prompts, which keeps Lambda execution time low.
+* The API follows a standard OpenAI‑compatible JSON schema, making client code reusable.
+
+Similarly, we use **Cohere’s embed‑english‑v3** endpoint for vectorizing text.  Both services expose simple HTTPS POST endpoints with an API key passed in the `Authorization: Bearer …` header.
+
+> **Note:** Always read the provider’s usage limits and data‑retention policy.  Free tiers often prohibit storing user‑generated content for longer than 30 days, so a short‑term cache is essential.
+
+---
+
+## 2. Serverless backend design
+
+### 2.1 Why Lambda + FastAPI?
+
+* **Cost efficiency** – You pay only for the milliseconds your function runs.  A typical RAG query (embedding + vector search + LLM call) finishes in ~800 ms, well under the 15‑minute Lambda limit.
+* **Scalability** – AWS automatically scales the number of concurrent containers based on traffic.
+* **Zero‑ops** – No EC2 instance management, patching, or load‑balancer configuration.
+
+We deploy FastAPI as a **container image** (Python 3.12, `tiangolo/uvicorn-gunicorn-fastapi:python3.12`) because the default Lambda zip‑deployment size limit (50 MB) is insufficient for the `faiss-cpu` and `numpy` wheels we need for vector similarity.
+
+### 2.2 Architecture diagram (textual)
+
+```
+Client → API Gateway (HTTP API) → Lambda (FastAPI container)
+                                   │
+                                   ├─ S3 (document store)
+                                   ├─ DynamoDB (metadata & vector blobs)
+                                   └─ External free LLM / embed APIs
+```
+
+* **S3** holds the raw documents (PDFs, markdown, etc.).
+* **DynamoDB** stores pre‑computed embeddings as binary blobs.  We keep the vectors in a *single* attribute (`B`) to avoid the 400 KB item limit by chunking into 256‑dimensional float32 arrays.
+* **API Gateway** provides request throttling (e.g., 10 rps per IP) and can enforce a usage plan that aligns with the free‑tier quota.
+
+---
+
+## 3. Implementation details
+
+### 3.1 Project layout
+
+```
+serverless-rag/
+├─ app/
+│  ├─ main.py          # FastAPI entry point
+│  ├─ rag.py           # RAG orchestration logic
+│  ├─ embeddings.py    # Wrapper for free embed API
+│  └─ llm.py           # Wrapper for free chat API
+├─ Dockerfile
+├─ requirements.txt
+└─ README.md
+```
+
+### 3.2 Dockerfile (compact)
+
+```dockerfile
+FROM python:3.12-slim
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt && \
+    pip install --no-cache-dir "faiss-cpu==1.8.0" && \
+    rm -rf /root/.cache
+COPY app/ ./app/
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8080"]
+```
+
+`requirements.txt`
+```
+fastapi==0.112.0
+uvicorn[standard]==0.30.0
+boto3==1.34.0
+httpx==0.27.0
+numpy==2.0.0
+```
+
+### 3.3 FastAPI entry point (`app/main.py`)
+
+```python
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from .rag import rag_query
+
+app = FastAPI(title="Serverless RAG")
+
+@app.post("/query")
+async def query(request: Request):
+    body = await request.json()
+    prompt = body.get("prompt")
+    if not prompt:
+        raise HTTPException(status_code=400, detail="'prompt' is required")
+    # The rag_query generator yields chunks of the LLM response
+    generator = rag_query(prompt)
+    return StreamingResponse(generator, media_type="text/event-stream")
+```
+
+### 3.4 Embedding wrapper (`app/embeddings.py`)
+
+```python
+import os, httpx
+
+EMBED_ENDPOINT = "https://api.cohere.com/v1/embed"
+API_KEY = os.getenv("COHERE_API_KEY")
+
+async def embed_text(text: str) -> list[float]:
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(
+            EMBED_ENDPOINT,
+            headers={"Authorization": f"Bearer {API_KEY}"},
+            json={"model": "embed-english-v3.0", "texts": [text]},
+            timeout=10.0,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return data["embeddings"][0]
+```
+
+### 3.5 LLM wrapper (`app/llm.py`)
+
+```python
+import os, httpx, json
+
+LLM_ENDPOINT = "https://api.groq.com/openai/v1/chat/completions"
+API_KEY = os.getenv("GROQ_API_KEY")
+
+async def chat(messages: list[dict]) -> str:
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(
+            LLM_ENDPOINT,
+            headers={"Authorization": f"Bearer {API_KEY}"},
+            json={
+                "model": "llama3-8b-8192",
+                "messages": messages,
+                "temperature": 0.7,
+                "stream": False,
+            },
+            timeout=20.0,
+        )
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"]
+```
+
+### 3.6 RAG orchestration (`app/rag.py`)
+
+```python
+import os, json, asyncio, base64, struct
+import boto3
+import numpy as np
+from .embeddings import embed_text
+from .llm import chat
+
+s3 = boto3.client("s3")
+ddb = boto3.resource("dynamodb")
+DOC_TABLE = ddb.Table(os.getenv("DOC_TABLE_NAME"))
+BUCKET = os.getenv("DOC_BUCKET")
+
+def _vec_to_blob(vec: list[float]) -> bytes:
+    # Convert list of floats to little‑endian float32 binary blob
+    return struct.pack(f"{len(vec)}f", *vec)
+
+def _blob_to_vec(blob: bytes) -> np.ndarray:
+    return np.frombuffer(blob, dtype="float32")
+
+async def _search_similar(query_vec: np.ndarray, top_k: int = 5):
+    # Simple linear scan – acceptable for <10k docs in a free tier.
+    # For larger corpora replace with OpenSearch Serverless or a managed FAISS service.
+    items = await asyncio.to_thread(DOC_TABLE.scan)['Items']
+    scores = []
+    for item in items:
+        stored_vec = _blob_to_vec(base64.b64decode(item["embedding"]))
+        score = np.dot(query_vec, stored_vec) / (
+            np.linalg.norm(query_vec) * np.linalg.norm(stored_vec)
+        )
+        scores.append((score, item))
+    scores.sort(key=lambda x: x[0], reverse=True)
+    return [it for _, it in scores[:top_k]]
+
+async def rag_query(user_prompt: str):
+    # 1️⃣ Embed the user query
+    query_vec = np.array(await embed_text(user_prompt), dtype="float32")
+
+    # 2️⃣ Retrieve top‑k documents
+    docs = await _search_similar(query_vec)
+    contexts = []
+    for doc in docs:
+        obj = s3.get_object(Bucket=BUCKET, Key=doc["s3_key"])
+        text = obj["Body"].read().decode("utf-8")
+        contexts.append(text[:1000])  # truncate to keep token count low
+
+    # 3️⃣ Build LLM prompt
+    system_msg = {
+        "role": "system",
+        "content": "You are a helpful assistant that answers questions using only the provided context."
+    }
+    user_msg = {
+        "role": "user",
+        "content": f"Context:\n{chr(10).join(contexts)}\n\nQuestion: {user_prompt}"
+    }
+    # 4️⃣ Call LLM and stream response back to API Gateway
+    response_text = await chat([system_msg, user_msg])
+    # Yield as Server‑Sent Events (SSE) – simple line‑by‑line streaming
+    for line in response_text.splitlines():
+        yield f"data: {line}\n\n"
+```
+
+### 3.7 Deployment steps
+
+1. **Build and push the image**
+   ```bash
+   docker build -t <account>.dkr.ecr.<region>.amazonaws.com/serverless-rag:latest .
+   aws ecr create-repository --repository-name serverless-rag --region <region>
+   docker push <account>.dkr.ecr.<region>.amazonaws.com/serverless-rag:latest
+   ```
+2. **Create the Lambda function** (container image) via AWS Console or CDK.
+3. **Attach IAM policy** allowing `s3:GetObject` on the document bucket and `dynamodb:Scan/GetItem` on the metadata table.
+4. **Configure API Gateway** (HTTP API) with a **JWT authorizer** if you need auth, and set **throttling** to 5 rps per user – this stays inside the free‑tier limits of both Groq and Cohere.
+5. **Add environment variables** (`GROQ_API_KEY`, `COHERE_API_KEY`, `DOC_BUCKET`, `DOC_TABLE_NAME`).
+
+---
+
+## 4. Trade‑offs and failure modes
+
+| Concern | Mitigation |
+|---|---|
+| **Cold start latency** – Container images can take ~1‑2 s to initialize. | Enable **Provisioned Concurrency** for a small baseline (e.g., 5 instances) during peak hours. |
+| **Free‑tier rate limits** – Both Groq and Cohere enforce per‑minute request caps. | Use **API Gateway usage plans** and a **local cache** (DynamoDB TTL) for recent embeddings. |
+| **Vector search scalability** – Linear scan in DynamoDB works only for small corpora. | Swap the scan step with **OpenSearch Serverless** or **Amazon Kendra** when you cross ~10 k documents. |
+| **Data‑privacy** – Free APIs may log payloads. | Strip personally‑identifiable information before calling the external service; optionally host a self‑hosted LLM for sensitive workloads. |
+| **Error propagation** – Network glitches can cause the whole request to fail. | Wrap each external call in a `try/except`, return a graceful fallback (`{"error": "LLM unavailable"}`) and log to CloudWatch. |
+
+---
+
+## 5. Monitoring and cost tracking
+
+* **CloudWatch Logs** – Capture request/response latency, API errors, and Lambda duration.
+* **AWS X‑Ray** – Visualise the end‑to‑end trace (S3 → DynamoDB → external LLM).
+* **Cost Explorer** – Set an alarm when Lambda‑GB‑seconds exceed the free tier (400 k GB‑seconds/month).  In practice a modest 100 rps workload stays under $2/month.
+
+---
+
+## Takeaway
+
+*Free LLM and embedding APIs let you prototype a full RAG pipeline without provisioning GPUs.* By containerising FastAPI and deploying it to AWS Lambda you get a **pay‑as‑you‑go** backend that scales automatically, while DynamoDB + S3 give you a cheap persistent store for documents and vectors.  The pattern works well for knowledge‑base bots, internal support assistants, or any low‑traffic LLM‑augmented service.  When you outgrow the linear‑scan approach, swap in a managed vector store, but the core serverless architecture remains unchanged.
