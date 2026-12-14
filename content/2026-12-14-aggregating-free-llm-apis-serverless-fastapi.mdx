@@ -1,0 +1,296 @@
+---
+title: "Aggregating Free LLM APIs in a Serverless FastAPI Backend"
+publishedAt: "2026-12-14"
+summary: "A step‑by‑step guide to building a FastAPI service on AWS Lambda that routes requests to multiple free LLM providers, caches results, and degrades gracefully."
+---
+
+In the last week a handful of community‑curated resources have surfaced that list dozens of free LLM endpoints – from DeepSeek to Google’s Nano Banana 3 – and the excitement around them is palpable.  While the variety is great for experimentation, it also creates a new operational problem: **how do you build a production‑grade backend that can safely call any of these services, handle their quirks, and stay within the free tier?**
+
+This post walks through a concrete architecture built with FastAPI, AWS Lambda, API Gateway, and DynamoDB that solves exactly that problem.  I’ll cover the overall design, key code snippets, and operational tips you can copy into your own projects.
+
+---
+
+## 1. The Free LLM Landscape
+
+The GitHub repo *awesome‑free‑ai‑apis* (⭐2.8k) aggregates more than 80 free endpoints, ranging from OpenAI‑compatible wrappers to vendor‑specific REST APIs [[RitOnchain/awesome‑free‑ai‑apis](https://github.com/RitOnchain/awesome-free-ai-apis)].  A few notable entries that have attracted buzz this week are:
+
+* **Nano Banana 3** – Google’s ultra‑light 1.5B‑parameter model designed for edge inference [[Nano Banana 3](https://blog.google/innovation-and-ai/models-and-research/gemini-models/nano-banana-3/)].
+* **DeepSeek‑v4.1‑Flash‑1214** – a fast, instruction‑tuned model with a generous free tier [[DeepSeek Update](https://api-docs.deepseek.com/zh-cn/updates/)].
+* **GPT‑6.3 Astra** – OpenAI’s latest preview, still in closed beta but already being referenced as a benchmark for future free‑tier offerings [[OpenAI GPT‑6.3](https://openai.com/index/introducing-gpt-6-3-astra/)].
+
+These APIs differ in authentication (API keys, OAuth, or none), request payload format (JSON vs. form‑data), and rate‑limit policies.  A naïve client that hard‑codes a single provider will quickly run into throttling or unexpected schema changes.  The goal of the architecture below is to **abstract these differences behind a stable internal contract**.
+
+---
+
+## 2. High‑Level Architecture
+
+```
++-------------------+       +-------------------+       +-------------------+
+|   API Gateway    | <---> |   Lambda (FastAPI) | <---> |   DynamoDB Cache   |
++-------------------+       +-------------------+       +-------------------+
+                                   |
+                                   v
+                       +---------------------------+
+                       |  Provider Adapters (Python) |
+                       +---------------------------+
+                                   |
+        +--------------------------+--------------------------+
+        |                         |                          |
+        v                         v                          v
+  OpenAI‑compatible          DeepSeek‑v4.1‑Flash          Nano‑Banana‑3
+  (e.g., https://api… )      (https://api.deepseek.com)   (https://generativelanguage.googleapis.com)
+```
+
+**Key components**
+
+* **API Gateway** – exposes a single HTTPS endpoint (`/v1/completions`) and forwards the request to Lambda.  It also handles throttling at the edge, protecting downstream services.
+* **FastAPI Lambda** – the core service written in FastAPI, packaged with `Mangum` to run on AWS Lambda.  It receives a normalized request, selects a provider, and returns a unified response.
+* **Provider adapters** – thin Python modules that translate the internal request schema into the provider‑specific HTTP call and back.
+* **DynamoDB cache** – stores recent prompts and responses keyed by a hash of the prompt + provider.  This reduces duplicate calls and keeps you within free quotas.
+
+The design emphasizes **statelessness** (apart from the cache) so that scaling is handled automatically by Lambda’s concurrency model.
+
+---
+
+## 3. Implementing the FastAPI Service
+
+### 3.1 Project layout
+
+```
+my‑llm‑aggregator/
+├─ app/
+│  ├─ main.py          # FastAPI entry point
+│  ├─ schema.py        # Pydantic models for request/response
+│  ├─ adapters/
+│  │   ├─ __init__.py
+│  │   ├─ openai.py
+│  │   ├─ deepseek.py
+│  │   └─ nano_banana.py
+│  └─ cache.py         # DynamoDB helper
+├─ requirements.txt
+└─ serverless.yml      # SAM/Serverless Framework config
+```
+
+### 3.2 Normalized request model (`schema.py`)
+
+```python
+from pydantic import BaseModel, Field
+from typing import List, Optional
+
+class Message(BaseModel):
+    role: str = Field(..., description="system, user, or assistant")
+    content: str
+
+class CompletionRequest(BaseModel):
+    model: str = Field(..., description="Logical model name, e.g. 'nano-banana-3' or 'deepseek-flash'")
+    messages: List[Message]
+    temperature: Optional[float] = 0.7
+    max_tokens: Optional[int] = 512
+```
+
+The `model` field is **internal** – it maps to a concrete provider in `adapters/__init__.py`.
+
+### 3.3 Provider adapters
+
+Each adapter implements a single function:
+
+```python
+async def call(request: CompletionRequest) -> dict:
+    """Send the request to the concrete API and return the raw JSON response."""
+```
+
+#### OpenAI‑compatible example (`adapters/openai.py`)
+
+```python
+import httpx, os
+from ..schema import CompletionRequest
+
+ENDPOINT = os.getenv("OPENAI_ENDPOINT", "https://api.openai.com/v1/chat/completions")
+API_KEY = os.getenv("OPENAI_API_KEY")
+
+async def call(request: CompletionRequest) -> dict:
+    payload = {
+        "model": "gpt-3.5-turbo",
+        "messages": [msg.dict() for msg in request.messages],
+        "temperature": request.temperature,
+        "max_tokens": request.max_tokens,
+    }
+    headers = {"Authorization": f"Bearer {API_KEY}"}
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(ENDPOINT, json=payload, headers=headers, timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+```
+
+#### DeepSeek adapter (`adapters/deepseek.py`)
+
+```python
+import httpx, os
+from ..schema import CompletionRequest
+
+ENDPOINT = "https://api.deepseek.com/v1/chat/completions"
+API_KEY = os.getenv("DEEPSEEK_API_KEY")
+
+async def call(request: CompletionRequest) -> dict:
+    payload = {
+        "model": "deepseek-v4.1-flash",
+        "messages": [msg.dict() for msg in request.messages],
+        "temperature": request.temperature,
+        "max_tokens": request.max_tokens,
+    }
+    headers = {"Authorization": f"Bearer {API_KEY}"}
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(ENDPOINT, json=payload, headers=headers, timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+```
+
+#### Nano Banana 3 adapter (`adapters/nano_banana.py`)
+
+Google’s Gemini endpoint uses a slightly different shape:
+
+```python
+import httpx, os, uuid
+from ..schema import CompletionRequest
+
+ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash-001:generateContent"
+API_KEY = os.getenv("GOOGLE_API_KEY")
+
+async def call(request: CompletionRequest) -> dict:
+    # Convert messages to Gemini's 'contents' format
+    contents = [{"role": m.role, "parts": [{"text": m.content}]} for m in request.messages]
+    payload = {
+        "contents": contents,
+        "generationConfig": {
+            "temperature": request.temperature,
+            "maxOutputTokens": request.max_tokens,
+        },
+        "systemInstruction": {"parts": [{"text": "You are a helpful assistant."}]},
+    }
+    url = f"{ENDPOINT}?key={API_KEY}"
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(url, json=payload, timeout=15)
+        resp.raise_for_status()
+        return resp.json()
+```
+
+### 3.4 Router and fallback logic (`main.py`)
+
+```python
+import hashlib, json
+from fastapi import FastAPI, HTTPException, Depends
+from mangum import Mangum
+from .schema import CompletionRequest
+from .cache import get_cached, set_cached
+from .adapters import openai, deepseek, nano_banana
+
+app = FastAPI(title="Free LLM Aggregator")
+handler = Mangum(app)  # Lambda entry point
+
+PROVIDER_MAP = {
+    "openai": openai,
+    "deepseek": deepseek,
+    "nano-banana-3": nano_banana,
+}
+
+def _hash_prompt(request: CompletionRequest, provider: str) -> str:
+    data = json.dumps({"model": request.model, "messages": [m.dict() for m in request.messages]}, sort_keys=True)
+    return hashlib.sha256((provider + data).encode()).hexdigest()
+
+@app.post("/v1/completions")
+async def completions(req: CompletionRequest):
+    provider_key = req.model.lower()
+    adapter = PROVIDER_MAP.get(provider_key)
+    if not adapter:
+        raise HTTPException(status_code=400, detail=f"Unknown model '{req.model}'. Available: {list(PROVIDER_MAP)}")
+
+    cache_key = _hash_prompt(req, provider_key)
+    cached = await get_cached(cache_key)
+    if cached:
+        return {"cached": True, "response": cached}
+
+    try:
+        raw = await adapter.call(req)
+    except httpx.HTTPStatusError as exc:
+        # Simple fallback: try a secondary provider if primary fails
+        fallback = "openai" if provider_key != "openai" else "deepseek"
+        fallback_adapter = PROVIDER_MAP[fallback]
+        raw = await fallback_adapter.call(req)
+        provider_key = fallback
+
+    # Normalise response to a tiny subset we expose
+    unified = {
+        "model": provider_key,
+        "choices": raw.get("choices") or raw.get("candidates"),
+    }
+    await set_cached(cache_key, unified)
+    return {"cached": False, "response": unified}
+```
+
+### 3.5 DynamoDB caching (`cache.py`)
+
+```python
+import os, json, aioboto3
+from botocore.exceptions import ClientError
+
+TABLE_NAME = os.getenv("CACHE_TABLE", "llm-prompt-cache")
+TTL_SECONDS = 86400  # 24 h
+
+async def get_cached(key: str):
+    async with aioboto3.resource("dynamodb") as dynamo:
+        table = await dynamo.Table(TABLE_NAME)
+        try:
+            resp = await table.get_item(Key={"pk": key})
+            return resp.get("Item", {}).get("response")
+        except ClientError:
+            return None
+
+async def set_cached(key: str, response: dict):
+    async with aioboto3.resource("dynamodb") as dynamo:
+        table = await dynamo.Table(TABLE_NAME)
+        await table.put_item(Item={
+            "pk": key,
+            "response": response,
+            "ttl": int(time.time()) + TTL_SECONDS,
+        })
+```
+
+---
+
+## 4. Operational Tips
+
+### 4.1 Rate‑limit awareness
+
+Free tiers often impose **per‑minute** limits (e.g., 60 req/min for DeepSeek).  The API Gateway can enforce a usage plan that throttles at the edge, preventing bursts that would cause 429 responses downstream.  In `serverless.yml` you can add:
+
+```yaml
+resources:
+  RateBasedRule:
+    Type: AWS::WAFv2::RateBasedStatement
+    Properties:
+      Limit: 1000   # total requests per 5 min across all users
+```
+
+### 4.2 Monitoring & alerts
+
+* **CloudWatch Logs** – capture latency (`request_time_ms`) and whether a response was cached.
+* **Metrics** – emit a custom `FreeLLMCalls` counter with a `provider` dimension.  Set alarms if a provider’s error rate exceeds 5 %.
+* **Tracing** – enable X‑Ray for the Lambda; it will show external HTTP calls, helping you spot a flaky endpoint.
+
+### 4.3 Security considerations
+
+* Store API keys in **AWS Secrets Manager** and reference them via environment variables (`{{resolve:secretsmanager:...}}`).
+* Enforce **least‑privilege IAM** – the Lambda only needs `dynamodb:*` on the cache table and `secretsmanager:GetSecretValue`.
+* Validate incoming payload size (max 8 KB) to avoid abuse of the free downstream quotas.
+
+### 4.4 When to fall back to a paid tier
+
+If you notice consistent throttling or quality degradation, consider a hybrid approach: use the free provider for low‑priority traffic and route high‑value requests to a paid model (e.g., OpenAI).  The adapter pattern makes this switch trivial – just add a new entry in `PROVIDER_MAP` and adjust the fallback logic.
+
+---
+
+## 5. Takeaway
+
+*Free LLM APIs are abundant, but their heterogeneity makes direct consumption risky.* By **normalising the contract**, **caching responses**, and **leveraging serverless primitives** you can build a resilient backend that extracts value from any free model while staying within quota limits.  The pattern shown here is reusable for other third‑party services (vector stores, image generation, etc.) – replace the adapter module and you’re ready to go.
+
+Feel free to fork the sample repository, add your own providers, and experiment with prompt‑level caching strategies.  The code is deliberately minimal; production deployments should add proper authentication, request validation, and observability as outlined in the operational checklist.
