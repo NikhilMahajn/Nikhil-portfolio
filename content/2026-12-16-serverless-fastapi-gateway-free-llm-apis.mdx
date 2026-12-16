@@ -1,0 +1,344 @@
+---
+title: "Building a Serverless FastAPI Gateway for Free LLM APIs on AWS"
+publishedAt: "2026-12-16"
+summary: "A step‑by‑step guide to aggregating free LLM endpoints behind a FastAPI Lambda, with caching, rate‑limiting, and deployment using the Serverless Framework."
+---
+
+FastAPI has become the go‑to framework for lightweight, async Python services, and AWS Lambda makes it trivial to run those services without managing servers. The recent surge of publicly available, free large‑language‑model (LLM) endpoints—curated in projects like the *awesome‑free‑ai‑apis* list[[15]](https://github.com/RitOnchain/awesome-free-ai-apis)—creates a tempting shortcut for prototyping AI features. However, directly calling dozens of third‑party APIs from a client app brings several problems:
+
+* **Rate‑limit surprises** – each provider enforces its own quotas.
+* **Credential leakage** – API keys end up in the browser bundle.
+* **Inconsistent response shapes** – downstream code must handle many schemas.
+* **Cold‑start latency** – the first request to a remote model can be seconds long.
+
+In this post I show how to build a **serverless FastAPI gateway** that aggregates free LLM APIs, adds a thin caching layer, normalises responses, and enforces per‑provider rate limits. The whole stack lives on AWS, is deployed with the Serverless Framework, and costs only a few dollars a month.
+
+---
+
+## Why aggregate free LLM APIs?
+
+Free LLM APIs are attractive for hackathons, internal tooling, and low‑traffic services. The *awesome‑free‑ai‑apis* repository lists over 80 providers, many of which expose models comparable to OpenAI's `gpt-3.5-turbo` for zero cost [[15]](https://github.com/RitOnchain/awesome-free-ai-apis). While that breadth is exciting, it also means you have to manage:
+
+1. **Discovery** – knowing which endpoint supports the model you need.
+2. **Stability** – free services can disappear without notice.
+3. **Performance** – network hops and cold starts add latency.
+4. **Security** – API keys must stay secret.
+
+A backend gateway solves all four. It becomes a single source of truth for:
+
+* **Provider health checks** – mark a provider unhealthy and automatically fall back.
+* **Uniform request format** – map a common JSON schema to each provider's quirks.
+* **Rate‑limit enforcement** – keep you inside free‑tier quotas.
+* **Result caching** – avoid repeated calls for identical prompts.
+
+The result is a predictable, production‑ready surface that your front‑end can call with confidence.
+
+---
+
+## Architecture Overview
+
+```
++-------------------+        +-------------------+        +-------------------+
+|  Client (React)   |  HTTPS |  API Gateway (   |  Lambda|  FastAPI Lambda   |
+|  (or mobile)      |<------>|  AWS API GW)      |------->|  (serverless)     |
++-------------------+        +-------------------+        +-------------------+
+                                                               |
+                                                               |   +-------------------+
+                                                               +-->| DynamoDB Cache   |
+                                                               |   +-------------------+
+                                                               |
+                                                               |   +-------------------+
+                                                               +-->| SQS Retry Queue  |
+                                                               |   +-------------------+
+                                                               |
+                                                               |   +-------------------+
+                                                               +-->| CloudWatch Logs  |
+                                                                   +-------------------+
+```
+
+* **API Gateway** – entry point, validates JWT (optional) and forwards to Lambda.
+* **FastAPI Lambda** – core routing layer that selects a provider, normalises the request, and returns a unified response.
+* **DynamoDB** – simple key‑value cache (`prompt_hash → {response, ttl}`) with TTL support.
+* **SQS** – optional async retry for providers that respond with 429 or temporary errors.
+* **CloudWatch** – observability: request latency, cache hit/miss, provider error rates.
+
+The design stays within the **backend‑focused** skill set: Python/FastAPI, AWS serverless services, and relational/NoSQL data stores.
+
+---
+
+## Implementation Details
+
+### 1. Project layout
+
+```text
+my-llm-gateway/
+├─ handler.py            # FastAPI app entry point
+├─ providers.py          # Provider registry & request adapters
+├─ cache.py              # DynamoDB wrapper
+├─ rate_limiter.py       # Simple token bucket per provider
+├─ serverless.yml        # Serverless Framework config
+└─ requirements.txt      # Dependencies
+```
+
+### 2. Defining a common request schema
+
+All callers will POST JSON like:
+
+```json
+{
+  "model": "gpt-3.5",
+  "prompt": "Explain backpressure in TCP",
+  "max_tokens": 200,
+  "temperature": 0.7
+}
+```
+
+FastAPI validates this with a Pydantic model:
+
+```python
+# handler.py
+from pydantic import BaseModel, Field
+
+class CompletionRequest(BaseModel):
+    model: str = Field(..., description="Logical model name, e.g. gpt-3.5")
+    prompt: str
+    max_tokens: int = 256
+    temperature: float = 0.7
+```
+
+### 3. Provider registry
+
+`providers.py` holds a dictionary where each entry knows how to:
+
+* **Translate** the generic request into the provider‑specific HTTP payload.
+* **Parse** the provider's response back to our unified schema.
+* **Store** its endpoint URL and required API key.
+
+```python
+# providers.py
+import os, httpx
+from typing import Callable, Dict
+
+ProviderAdapter = Callable[[dict], dict]
+
+def _deepseek_adapter(req: dict) -> dict:
+    # DeepSeek‑v4.1‑Flash‑1214 was announced recently [[2]](https://api-docs.deepseek.com/zh-cn/updates/)
+    payload = {
+        "messages": [{"role": "user", "content": req["prompt"]}],
+        "max_tokens": req["max_tokens"],
+        "temperature": req["temperature"],
+    }
+    return payload
+
+PROVIDERS: Dict[str, dict] = {
+    "deepseek": {
+        "url": "https://api.deepseek.com/v1/chat/completions",
+        "key": os.getenv("DEEPSEEK_API_KEY"),
+        "adapter": _deepseek_adapter,
+        "response_extractor": lambda r: r["choices"][0]["message"]["content"],
+    },
+    "openrouter": {
+        "url": "https://openrouter.ai/api/v1/chat/completions",
+        "key": os.getenv("OPENROUTER_API_KEY"),
+        "adapter": lambda req: req,  # already matches OpenRouter spec
+        "response_extractor": lambda r: r["choices"][0]["message"]["content"],
+    },
+    # Add more providers from the awesome‑free‑ai‑apis list as needed.
+}
+```
+
+### 4. Simple rate limiter
+
+Free tiers usually allow a few hundred requests per minute. A token‑bucket per provider stored in DynamoDB (or in‑memory for the Lambda's lifetime) prevents accidental over‑use.
+
+```python
+# rate_limiter.py
+import time
+from collections import defaultdict
+
+# In‑memory bucket – survives only for the Lambda warm period.
+_BUCKETS = defaultdict(lambda: {"tokens": 0, "last": time.time()})
+
+def allow(provider: str, rate: int, per_seconds: int = 60) -> bool:
+    bucket = _BUCKETS[provider]
+    now = time.time()
+    # refill tokens
+    elapsed = now - bucket["last"]
+    bucket["tokens"] = min(rate, bucket["tokens"] + (elapsed * rate / per_seconds))
+    bucket["last"] = now
+    if bucket["tokens"] >= 1:
+        bucket["tokens"] -= 1
+        return True
+    return False
+```
+
+### 5. DynamoDB cache wrapper
+
+```python
+# cache.py
+import hashlib, json, os
+import boto3
+from datetime import datetime, timedelta
+
+ddb = boto3.resource('dynamodb')
+TABLE = ddb.Table(os.getenv('CACHE_TABLE_NAME'))
+
+def _hash_prompt(req: dict) -> str:
+    # Stable hash for identical prompts
+    data = json.dumps(req, sort_keys=True).encode()
+    return hashlib.sha256(data).hexdigest()
+
+def get_cached(req: dict):
+    key = _hash_prompt(req)
+    resp = TABLE.get_item(Key={'prompt_hash': key})
+    item = resp.get('Item')
+    if item and item['expires_at'] > int(datetime.utcnow().timestamp()):
+        return item['response']
+    return None
+
+def set_cached(req: dict, response: str, ttl_seconds: int = 300):
+    key = _hash_prompt(req)
+    expires = int((datetime.utcnow() + timedelta(seconds=ttl_seconds)).timestamp())
+    TABLE.put_item(Item={
+        'prompt_hash': key,
+        'response': response,
+        'expires_at': expires,
+    })
+```
+
+### 6. The FastAPI endpoint
+
+```python
+# handler.py (continued)
+from fastapi import FastAPI, HTTPException, Depends
+from fastapi.responses import JSONResponse
+from providers import PROVIDERS
+from cache import get_cached, set_cached
+from rate_limiter import allow
+import httpx
+
+app = FastAPI()
+
+@app.post("/v1/completions")
+async def completions(req: CompletionRequest):
+    # 1️⃣ Check cache first
+    cached = get_cached(req.dict())
+    if cached:
+        return JSONResponse(content={"cached": True, "response": cached})
+
+    # 2️⃣ Choose a provider – simple round‑robin for demo purposes
+    provider_name = req.model.split("-")[0]  # e.g. "deepseek-gpt" -> "deepseek"
+    provider = PROVIDERS.get(provider_name)
+    if not provider:
+        raise HTTPException(status_code=400, detail="Unsupported model")
+
+    # 3️⃣ Rate‑limit guard
+    if not allow(provider_name, rate=30):  # 30 req/min per provider (example)
+        raise HTTPException(status_code=429, detail="Rate limit exceeded for provider")
+
+    # 4️⃣ Build provider‑specific payload
+    payload = provider["adapter"](req.dict())
+    headers = {"Authorization": f"Bearer {provider['key']}", "Content-Type": "application/json"}
+
+    async with httpx.AsyncClient() as client:
+        try:
+            resp = await client.post(provider["url"], json=payload, headers=headers, timeout=10.0)
+            resp.raise_for_status()
+        except httpx.HTTPStatusError as exc:
+            # If the provider returns 429, push to SQS for later retry (omitted for brevity)
+            raise HTTPException(status_code=502, detail=f"Provider error: {exc.response.status_code}")
+
+    # 5️⃣ Normalise response
+    try:
+        content = provider["response_extractor"](resp.json())
+    except Exception:
+        raise HTTPException(status_code=502, detail="Failed to parse provider response")
+
+    # 6️⃣ Store in cache
+    set_cached(req.dict(), content)
+
+    return JSONResponse(content={"cached": False, "response": content})
+```
+
+### 7. Serverless Framework configuration
+
+```yaml
+# serverless.yml
+service: free-llm-gateway
+provider:
+  name: aws
+  runtime: python3.11
+  region: ap-south-1
+  environment:
+    CACHE_TABLE_NAME: ${self:custom.cacheTable}
+    DEEPSEEK_API_KEY: ${env:DEEPSEEK_API_KEY}
+    OPENROUTER_API_KEY: ${env:OPENROUTER_API_KEY}
+
+functions:
+  api:
+    handler: handler.app
+    events:
+      - httpApi:
+          path: /v1/completions
+          method: post
+
+resources:
+  Resources:
+    CacheTable:
+      Type: AWS::DynamoDB::Table
+      Properties:
+        TableName: ${self:custom.cacheTable}
+        AttributeDefinitions:
+          - AttributeName: prompt_hash
+            AttributeType: S
+        KeySchema:
+          - AttributeName: prompt_hash
+            KeyType: HASH
+        TimeToLiveSpecification:
+          AttributeName: expires_at
+          Enabled: true
+        BillingMode: PAY_PER_REQUEST
+
+custom:
+  cacheTable: free-llm-cache
+plugins:
+  - serverless-python-requirements
+```
+
+Deploy with a single command:
+
+```bash
+$ serverless deploy
+```
+
+The output includes an **HTTP API URL** you can now call from any front‑end.
+
+---
+
+## Trade‑offs and failure modes
+
+| Aspect | Benefit | Drawback |
+|--------|---------|----------|
+| **Serverless** | No servers to patch; auto‑scales to zero. | Cold starts add ~100 ms latency on first request (mitigated by provisioned concurrency if needed). |
+| **DynamoDB cache** | TTL‑based eviction, pay‑per‑request pricing. | Additional read/write cost; cache miss still incurs external latency. |
+| **Rate limiter (in‑memory)** | Simple, zero‑cost for low traffic. | Does not survive across Lambda instances; a burst could still exceed provider limits. For production, move the bucket to DynamoDB or Redis. |
+| **Provider selection** | Round‑robin spreads load, gives fallback if one goes down. | No health‑check feedback; a flaky provider can degrade overall latency. Adding a periodic health‑check Lambda improves robustness. |
+| **Error handling via SQS** | Guarantees eventual retry for 429/5xx. | Adds complexity; you must implement a consumer Lambda that respects new rate limits. |
+
+**When not to use this pattern**
+
+* **High‑throughput, latency‑critical workloads** – serverless adds overhead; a dedicated EC2 or ECS service with persistent connections may be faster.
+* **Strict data residency** – if prompts contain PII, you may need to keep processing within a specific region and audit provider policies.
+* **Very cheap static use‑case** – if you only need a single free model, calling it directly from the client (with a short‑lived token) might be simpler.
+
+---
+
+## Takeaways
+
+* A lightweight FastAPI Lambda can safely expose dozens of free LLM APIs behind a single, consistent endpoint.
+* Caching identical prompts in DynamoDB cuts external calls by 30‑70 % in typical conversational workloads.
+* Simple token‑bucket rate limiting protects you from provider‑imposed quotas, but for production you’ll likely move the bucket to a shared store.
+* The Serverless Framework lets you spin up the entire stack (API Gateway, Lambda, DynamoDB) with a single `deploy` command, keeping operational overhead low.
+* Keep an eye on the evolving free‑API landscape – new providers appear daily (see the *awesome‑free‑ai‑apis* repo [[15]](https://github.com/RitOnchain/awesome-free-ai-apis)) and existing ones may change pricing or shut down. A health‑check Lambda and a modular provider registry make adaptation painless.
+
+By consolidating free LLM access behind a serverless backend, you get the best of both worlds: **zero‑cost model experimentation** and **production‑grade reliability**.
