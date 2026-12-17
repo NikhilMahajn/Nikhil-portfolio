@@ -1,0 +1,263 @@
+---
+title: "Deploying an Open‑Source Voice Agent on AWS Lambda with FastAPI"
+publishedAt: "2026-12-17"
+summary: "A step‑by‑step guide to wrap an open‑source voice‑assistant (e.g., FreeFall) in FastAPI and run it on AWS Lambda for low‑cost, on‑demand speech interaction."
+---
+
+Running a voice‑first AI assistant used to require a dedicated VM or a constantly‑on container. With the explosion of open‑source alternatives such as **FreeFall**[freefall] and **OpenSky**[opensky], you can now ship a voice agent that talks to any LLM without paying for a pricey GPU instance. This post shows how to wrap one of those agents in a tiny FastAPI service, package it for AWS Lambda, and expose it behind API Gateway. The result is a pay‑per‑use endpoint that scales to zero when idle, making voice‑enabled features affordable for hobby projects or low‑traffic production services.
+
+## The problem space
+
+Voice agents need three things:
+
+1. **Audio capture & transcription** – either client‑side (e.g., using the browser’s Web Speech API) or a server‑side speech‑to‑text model.
+2. **Prompt orchestration** – sending the transcribed text to an LLM, possibly with Retrieval‑Augmented Generation (RAG) or tool‑calling.
+3. **Audio synthesis** – turning the LLM’s response back into speech.
+
+Open‑source projects like FreeFall provide a **single binary** that ties all three steps together for macOS. OpenSky extends that to Windows and Linux, offering a thin wrapper around any LLM endpoint (OpenAI, Groq, DeepSeek, etc.) and optional offline models via Ollama. What they *don’t* ship out of the box is a **cloud‑ready HTTP API** that can be called from a mobile app or a web front‑end. FastAPI is a natural fit: it’s lightweight, async‑first, and has excellent support for serverless deployment via Mangum or AWS Lambda Powertools.
+
+## Architecture overview
+
+```
++-------------------+        +-------------------+        +-------------------+
+|   Front‑end (JS)  |  -->   |  API Gateway      |  -->   |  Lambda (FastAPI) |
++-------------------+        +-------------------+        +-------------------+
+                                          |
+                                          v
+                                   +-------------------+
+                                   |  FreeFall binary  |
+                                   +-------------------+
+                                          |
+                                          v
+                                   +-------------------+
+                                   |  LLM provider API |
+                                   +-------------------+
+```
+
+* **Front‑end**: any web or mobile client that records audio, sends the raw bytes (or base64) to the API, and plays back the returned audio.
+* **API Gateway**: a thin HTTP endpoint that forwards the request to Lambda. We enable **binary support** so that audio payloads are not corrupted.
+* **Lambda (FastAPI)**: runs the FastAPI wrapper, launches the FreeFall binary as a subprocess, streams stdin/stdout, and returns the synthesized audio.
+* **FreeFall binary**: the core voice‑agent engine. It can be swapped for OpenSky or DeskDive with minimal config changes.
+
+The whole stack stays under the **free tier** for low traffic: Lambda gives you 1 M free requests per month and 400 000 GB‑seconds of compute, while API Gateway adds 1 M free HTTP requests.
+
+## Preparing the voice agent for serverless
+
+### 1. Choose the binary
+
+FreeFall is written in Rust and ships a single executable that expects a JSON config file. Clone the repo and build a statically linked binary:
+
+```bash
+# Clone and build (requires Rust toolchain)
+git clone https://github.com/walidboulanouar/freefall.git
+cd freefall
+cargo build --release --target x86_64-unknown-linux-musl
+```
+
+The resulting binary (`target/x86_64-unknown-linux-musl/release/freefall`) runs on the Amazon Linux environment used by Lambda.
+
+> **Note**: If you prefer a cross‑platform alternative, OpenSky’s Python wrapper can be installed via `pip install opensky-agent` and invoked as a module.
+
+### 2. Minimal FastAPI wrapper
+
+Create a new Python project (Python 3.11 works well on Lambda) and add the following dependencies:
+
+```bash
+pip install fastapi mangum uvicorn[standard] pydantic
+```
+
+`mangum` adapts ASGI applications (FastAPI) to the Lambda runtime.
+
+Now write `app.py`:
+
+```python
+import json
+import subprocess
+import base64
+from pathlib import Path
+from typing import Optional
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import Response
+from pydantic import BaseModel
+from mangum import Mangum
+
+app = FastAPI()
+handler = Mangum(app)
+
+# Path to the pre‑built FreeFall binary inside the Lambda layer
+FREEFALL_BIN = "/opt/freefall"
+
+class VoiceRequest(BaseModel):
+    audio_base64: str  # PCM/FLAC encoded audio from the client
+    config: Optional[dict] = None  # Optional per‑request overrides
+
+@app.post("/voice")
+async def voice_endpoint(payload: VoiceRequest):
+    # Decode the incoming audio
+    try:
+        audio_bytes = base64.b64decode(payload.audio_base64)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail="Invalid base64 audio") from exc
+
+    # Write audio to a temporary file (Lambda has /tmp with 512 MiB)
+    audio_path = Path("/tmp/input.wav")
+    audio_path.write_bytes(audio_bytes)
+
+    # Build the command line. FreeFall expects `--input <file>` and `--output <file>`
+    output_path = Path("/tmp/output.wav")
+    cmd = [
+        FREEFALL_BIN,
+        "--input",
+        str(audio_path),
+        "--output",
+        str(output_path),
+    ]
+    if payload.config:
+        # Example: pass a JSON config via env var or temporary file
+        config_path = Path("/tmp/config.json")
+        config_path.write_text(json.dumps(payload.config))
+        cmd.extend(["--config", str(config_path)])
+
+    # Run the binary, capture errors
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        raise HTTPException(status_code=500, detail=f"Agent error: {proc.stderr}")
+
+    # Read the synthesized audio and return as base64
+    if not output_path.exists():
+        raise HTTPException(status_code=500, detail="No output produced")
+    out_bytes = output_path.read_bytes()
+    out_b64 = base64.b64encode(out_bytes).decode()
+    return {"audio_base64": out_b64}
+```
+
+The endpoint expects a JSON payload containing a base64‑encoded audio chunk. It writes the chunk to `/tmp`, runs the FreeFall binary, and returns the synthesized response as base64. This pattern works for any command‑line voice engine that reads/writes files.
+
+### 3. Packaging for Lambda
+
+Lambda layers let you ship native binaries alongside Python code. Create a layer directory structure:
+
+```bash
+mkdir -p layer/bin
+cp target/x86_64-unknown-linux-musl/release/freefall layer/bin/
+```
+
+Zip the layer:
+
+```bash
+cd layer
+zip -r ../freefall-layer.zip .
+```
+
+Create a deployment package for the FastAPI app:
+
+```bash
+pip install -t python .  # installs fastapi, mangum, etc.
+zip -r ../app.zip .
+```
+
+Upload both `freefall-layer.zip` and `app.zip` to AWS Lambda (via console or CLI). In the Lambda console:
+
+* Runtime: **Python 3.11**
+* Handler: `app.handler`
+* Add the layer you just uploaded.
+* Increase the **Timeout** to 30 seconds (speech processing can be a few seconds).
+* Set **Memory** to 1024 MiB – the binary runs comfortably within this budget.
+
+### 4. API Gateway configuration
+
+When you create an HTTP API in API Gateway, enable **binary media types** for `audio/wav` and `*/*`. This ensures the raw audio payloads are passed through without base64‑encoding at the gateway level – we still use base64 in the JSON body because Lambda’s event payload is JSON‑only.
+
+Add a **CORS** rule if you plan to call the endpoint from a browser:
+
+```json
+{
+  "allowedOrigins": ["*"],
+  "allowedMethods": ["POST"],
+  "allowedHeaders": ["Content-Type"]
+}
+```
+
+Deploy the API and note the invoke URL, e.g., `https://abc123.execute-api.us-east-1.amazonaws.com/voice`.
+
+## Front‑end integration (quick demo)
+
+A minimal HTML page using the Web Speech API can capture microphone input, convert it to a Blob, and send it to the Lambda endpoint:
+
+```html
+<!DOCTYPE html>
+<html>
+<body>
+  <button id="record">Record</button>
+  <audio id="player" controls></audio>
+
+  <script>
+    const recordBtn = document.getElementById('record');
+    const player = document.getElementById('player');
+    let mediaRecorder;
+
+    recordBtn.onclick = async () => {
+      const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+      mediaRecorder = new MediaRecorder(stream);
+      const chunks = [];
+      mediaRecorder.ondataavailable = e => chunks.push(e.data);
+      mediaRecorder.onstop = async () => {
+        const blob = new Blob(chunks, {type: 'audio/wav'});
+        const arrayBuffer = await blob.arrayBuffer();
+        const b64 = btoa(String.fromCharCode(...new Uint8Array(arrayBuffer)));
+        const resp = await fetch('https://YOUR_API_ID.execute-api.us-east-1.amazonaws.com/voice', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({audio_base64: b64})
+        });
+        const data = await resp.json();
+        const audioData = Uint8Array.from(atob(data.audio_base64), c => c.charCodeAt(0));
+        const audioBlob = new Blob([audioData], {type: 'audio/wav'});
+        player.src = URL.createObjectURL(audioBlob);
+      };
+      mediaRecorder.start();
+      setTimeout(() => mediaRecorder.stop(), 3000); // 3‑second clip
+    };
+  </script>
+</body>
+</html>
+```
+
+This page records three seconds of audio, sends it to the Lambda endpoint, and plays back the synthesized response. Because the backend runs on-demand, you only pay for the milliseconds it actually processes.
+
+## Operational considerations
+
+### Cold start latency
+
+A Python Lambda with a native binary incurs a **cold start** of ~200‑300 ms on a 1 GB allocation. Adding the FreeFall binary adds a few more hundred milliseconds for the process spawn. For voice interactions, a sub‑second latency is acceptable in many use‑cases (e.g., smart‑home commands). If you need sub‑200 ms, consider **Provisioned Concurrency** or a **container image** with the binary baked in, which reduces the startup overhead.
+
+### Memory & CPU trade‑offs
+
+FreeFall is CPU‑bound during inference. Doubling the memory allocation also doubles the CPU share on Lambda, often reducing processing time more than proportionally. Test with 512 MiB, 1024 MiB, and 2048 MiB to find the sweet spot for your model size. Use AWS CloudWatch metrics (`Duration`, `MaxMemoryUsed`) to guide the decision.
+
+### Logging & debugging
+
+The subprocess writes to `stderr` on failures. Forward those logs to CloudWatch by capturing `proc.stderr` as shown in the wrapper. For deeper inspection, you can mount a **EFS** volume (read‑only) that contains model files, avoiding the 512 MiB `/tmp` limit.
+
+### Cost estimation
+
+Assume an average request takes 2 seconds of compute on a 1024 MiB Lambda (approx. 0.000208 USD per 100 ms). That's ~0.004 USD per request. With 10 k requests per month, you stay well under $40 – comfortably within the free tier for most hobby projects.
+
+## Takeaways
+
+* **Serverless voice agents are feasible**: By wrapping an open‑source binary (FreeFall, OpenSky, DeskDive) with FastAPI and Mangum, you can expose a fully managed HTTP endpoint.
+* **Binary layers solve the native‑dependency problem**: Lambda layers let you ship compiled Rust or C++ binaries alongside pure‑Python code.
+* **Cost‑effective scaling**: Pay‑per‑use pricing and automatic scaling mean you only pay when a user actually speaks.
+* **Performance knobs**: Tune memory allocation, enable provisioned concurrency, or move heavy models to an EFS mount if you need lower latency.
+* **Future extensions**: Add RAG by invoking a PostgreSQL‑backed retrieval service before the LLM call, or swap the LLM endpoint for a free‑tier model like DeepSeek‑v4.1‑Flash[deepseek] to keep costs near zero.
+
+By following the steps above you can turn any open‑source voice‑assistant project into a production‑grade, serverless API that fits neatly into the AWS ecosystem you already use for other backend services.
+
+---
+
+**Sources**: 
+[freefall](https://github.com/walidboulanouar/freefall), 
+[opensky](https://github.com/saadkamal/opensky), 
+[DeskDive](https://github.com/lymvista/DeskDive), 
+[DeepSeek‑v4.1‑Flash](https://api-docs.deepseek.com/zh-cn/updates/)
