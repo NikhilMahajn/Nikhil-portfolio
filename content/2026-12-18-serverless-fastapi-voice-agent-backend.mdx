@@ -1,0 +1,323 @@
+---
+title: "Serverless FastAPI Backend for Open‑Source Voice Agents on AWS Lambda"
+publishedAt: "2026-12-18"
+summary: "A step‑by‑step guide to wiring open‑source voice agents like FreeFall to a FastAPI‑based, serverless backend on AWS Lambda, with real‑time streaming, auth, and cost‑effective scaling."
+---
+
+Voice agents are moving from niche experiments to everyday productivity tools. Projects such as **FreeFall**[1] and **DeskDive**[2] provide open‑source, cross‑platform front‑ends that can talk to any LLM. The missing piece for many developers is a backend that can ingest audio, forward it to a model, and return the response with millisecond‑level latency—all without provisioning EC2 instances.
+
+In this post I walk through a **serverless FastAPI backend** that satisfies those needs. We’ll cover:
+
+* Real‑time audio streaming with FastAPI WebSockets.
+* Secure, multi‑tenant authentication using JWT.
+* Deploying to AWS Lambda via the Serverless Framework.
+* Cost‑effective scaling and observability.
+
+The goal is a production‑ready pattern you can drop into any voice‑agent client, whether you’re using FreeFall, DeskDive, or a custom UI.
+
+---
+
+## 1. High‑level architecture
+
+```
++----------------+        +----------------------+        +-------------------+
+|   Voice Agent  | <----> |  FastAPI Lambda (WS) | <----> |  LLM inference    |
+|  (FreeFall,    |        |  (audio chunks)      |        |  (DeepSeek, OpenAI|
+|   DeskDive)    |        +----------------------+        +-------------------+
++----------------+               |   ^   |
+                                 |   |   |
+                                 v   |   v
+                         +-------------------+   +-------------------+
+                         |   S3 (audio blobs)|   |   SQS (async jobs) |
+                         +-------------------+   +-------------------+
+```
+
+* **Voice Agent** – runs locally, captures microphone audio, and streams it over a WebSocket connection.
+* **FastAPI Lambda** – a thin layer that buffers audio chunks, writes them to S3, and forwards a processing request via SQS. It also streams the LLM’s textual response back to the client.
+* **LLM inference** – can be any endpoint you control (e.g., a FastAPI service running DeepSeek‑v4.1‑Flash on another Lambda, an EC2 GPU node, or a hosted API). Keeping it separate lets you swap models without redeploying the agent backend.
+* **S3** – durable storage for raw audio; useful for debugging or compliance.
+* **SQS** – decouples the short‑lived Lambda from the potentially long inference job, avoiding the 15‑minute Lambda timeout.
+
+The design mirrors the pattern I used for serverless LLM backends in recent posts, but adds **real‑time streaming** and **audio persistence**, which are new requirements for voice agents.
+
+---
+
+## 2. Implementing the FastAPI Lambda
+
+### 2.1 Project layout
+
+```text
+backend/
+├─ app/
+│  ├─ main.py          # FastAPI entry point
+│  ├─ auth.py          # JWT utilities
+│  ├─ models.py        # Pydantic schemas
+│  └─ utils.py         # S3 & SQS helpers
+├─ requirements.txt
+└─ serverless.yml
+```
+
+### 2.2 Dependencies
+
+```bash
+fastapi==0.110.0
+uvicorn[standard]==0.27.0
+python-jose[cryptography]==3.3.0   # JWT
+boto3==1.34.0                     # AWS SDK
+aiobotocore==2.7.0                # async S3/SQS for Lambda
+```
+
+### 2.3 JWT authentication (auth.py)
+
+```python
+from jose import JWTError, jwt
+from fastapi import Depends, HTTPException, status
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
+
+SECRET_KEY = "${env:JWT_SECRET}"  # set in Serverless env vars
+ALGORITHM = "HS256"
+
+bearer = HTTPBearer()
+
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(bearer)):
+    token = credentials.credentials
+    try:
+        payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
+        return payload  # payload contains sub, email, etc.
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Invalid authentication credentials",
+        )
+```
+
+### 2.4 WebSocket endpoint (main.py)
+
+```python
+import json
+import uuid
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Depends
+from .auth import get_current_user
+from .utils import upload_chunk_to_s3, enqueue_inference_job
+
+app = FastAPI()
+
+@app.websocket("/ws/audio")
+async def audio_ws(websocket: WebSocket, user: dict = Depends(get_current_user)):
+    await websocket.accept()
+    session_id = str(uuid.uuid4())
+    s3_key_prefix = f"audio/{user['sub']}/{session_id}/"
+    chunk_index = 0
+    try:
+        while True:
+            data = await websocket.receive_bytes()
+            # Each message is a raw PCM chunk (e.g., 20 ms @ 16 kHz)
+            s3_key = f"{s3_key_prefix}{chunk_index}.raw"
+            await upload_chunk_to_s3(s3_key, data)
+            chunk_index += 1
+    except WebSocketDisconnect:
+        # Client finished streaming – trigger async inference
+        await enqueue_inference_job(
+            user_id=user["sub"],
+            session_id=session_id,
+            s3_prefix=s3_key_prefix,
+            reply_ws=websocket,  # keep reference for streaming back
+        )
+```
+
+> **Why we use S3 for each chunk** – Storing raw audio enables replay for QA, compliance, and future fine‑tuning. The per‑chunk approach keeps the Lambda memory footprint tiny (each chunk is a few kilobytes).
+
+### 2.5 Helper utilities (utils.py)
+
+```python
+import aiobotocore
+import json
+import os
+
+session = aiobotocore.get_session()
+S3_BUCKET = os.getenv("AUDIO_BUCKET")
+SQS_QUEUE_URL = os.getenv("INFERENCE_QUEUE_URL")
+
+async def upload_chunk_to_s3(key: str, data: bytes):
+    async with session.create_client('s3') as s3:
+        await s3.put_object(Bucket=S3_BUCKET, Key=key, Body=data)
+
+async def enqueue_inference_job(user_id: str, session_id: str, s3_prefix: str, reply_ws: any):
+    payload = {
+        "user_id": user_id,
+        "session_id": session_id,
+        "s3_prefix": s3_prefix,
+        "reply_ws_id": id(reply_ws)  # placeholder – see note below
+    }
+    async with session.create_client('sqs') as sqs:
+        await sqs.send_message(QueueUrl=SQS_QUEUE_URL, MessageBody=json.dumps(payload))
+```
+
+> **Note on `reply_ws`** – Lambda cannot keep a live WebSocket after it returns. In production you’d replace the direct reference with a **WebSocket API Gateway** connection ID, stored in a DynamoDB table. The inference worker then uses the API Gateway Management API to push messages back to the client. The code above keeps the example simple while still illustrating the flow.
+
+---
+
+## 3. Inference worker (separate Lambda)
+
+The worker pulls messages from the SQS queue, concatenates the audio chunks, runs speech‑to‑text (e.g., Whisper), forwards the transcript to an LLM, and streams the textual response back to the client.
+
+### 3.1 Minimal worker logic
+
+```python
+import boto3, json, os
+from pathlib import Path
+from whisper import load_model, transcribe  # pip install openai-whisper
+from my_llm_client import generate_response  # thin wrapper around DeepSeek or OpenAI
+
+s3 = boto3.client('s3')
+sqs = boto3.client('sqs')
+apig = boto3.client('apigatewaymanagementapi', endpoint_url=os.getenv('WS_API_ENDPOINT'))
+
+AUDIO_BUCKET = os.getenv('AUDIO_BUCKET')
+
+def lambda_handler(event, context):
+    for record in event['Records']:
+        msg = json.loads(record['body'])
+        prefix = msg['s3_prefix']
+        # 1️⃣ Gather all chunks
+        objs = s3.list_objects_v2(Bucket=AUDIO_BUCKET, Prefix=prefix)['Contents']
+        audio_bytes = b''.join(
+            s3.get_object(Bucket=AUDIO_BUCKET, Key=obj['Key'])['Body'].read()
+            for obj in sorted(objs, key=lambda o: o['Key'])
+        )
+        # 2️⃣ Speech‑to‑text
+        model = load_model('base')
+        transcript = transcribe(model, audio_bytes)
+        # 3️⃣ LLM generation
+        response = generate_response(transcript['text'])
+        # 4️⃣ Push response back via API GW
+        connection_id = msg['reply_ws_id']  # in real code, look up stored ID
+        apig.post_to_connection(
+            Data=json.dumps({"type": "llm_response", "text": response}),
+            ConnectionId=connection_id,
+        )
+```
+
+The worker runs on a **standard Lambda** (not provisioned concurrency) because inference is delegated to the LLM endpoint, which is typically the latency bottleneck.
+
+---
+
+## 4. Deploying with the Serverless Framework
+
+### 4.1 `serverless.yml`
+
+```yaml
+service: voice-agent-backend
+provider:
+  name: aws
+  runtime: python3.12
+  region: ap-south-1
+  stage: prod
+  environment:
+    JWT_SECRET: ${ssm:/voice-agent/jwt-secret~true}
+    AUDIO_BUCKET: ${self:custom.audioBucket}
+    INFERENCE_QUEUE_URL: ${cf:${self:service}-${self:provider.stage}.InferenceQueueUrl}
+    WS_API_ENDPOINT: https://${self:custom.apiGatewayId}.execute-api.${self:provider.region}.amazonaws.com/${self:provider.stage}
+
+custom:
+  audioBucket: voice-agent-audio-${self:provider.stage}
+  apiGatewayId: ${cf:${self:service}-${self:provider.stage}.WebSocketApiId}
+
+functions:
+  api:
+    handler: app.main.app
+    events:
+      - httpApi:
+          path: /ws/audio
+          method: GET
+          payload: '2.0'
+    timeout: 30
+    memorySize: 256
+  inferenceWorker:
+    handler: worker.lambda_handler
+    events:
+      - sqs:
+          arn: {"Fn::GetAtt": [InferenceQueue, Arn]}
+    timeout: 900
+    memorySize: 1024
+
+resources:
+  Resources:
+    AudioBucket:
+      Type: AWS::S3::Bucket
+      Properties:
+        BucketName: ${self:custom.audioBucket}
+        VersioningConfiguration:
+          Status: Enabled
+    InferenceQueue:
+      Type: AWS::SQS::Queue
+      Properties:
+        QueueName: voice-agent-inference-${self:provider.stage}
+    WebSocketApi:
+      Type: AWS::ApiGatewayV2::Api
+      Properties:
+        Name: voice-agent-ws-${self:provider.stage}
+        ProtocolType: WEBSOCKET
+        RouteSelectionExpression: $request.body.action
+```
+
+The `httpApi` event creates a **WebSocket‑compatible API Gateway** (AWS now supports WebSocket on HTTP APIs). The worker is wired to the SQS queue automatically.
+
+### 4.2 Deploy command
+
+```bash
+npm i -g serverless
+serverless deploy --stage prod
+```
+
+After deployment you’ll receive the WebSocket endpoint URL. Feed that into your voice‑agent client’s configuration.
+
+---
+
+## 5. Testing locally & observability
+
+### 5.1 Local development with `sam local`
+
+```bash
+sam build && sam local start-api -p 3000
+```
+
+Use `websocat` to simulate a client:
+
+```bash
+websocat ws://localhost:3000/ws/audio
+```
+
+Send raw PCM data (e.g., from `ffmpeg -i input.wav -f s16le -ar 16000 -ac 1 -`). The server will store the chunks in a local `/.aws-sam` bucket folder, allowing you to verify the S3 upload logic without touching the cloud.
+
+### 5.2 Metrics & alerts
+
+* **CloudWatch Logs** – automatically capture Lambda stdout/stderr.
+* **Custom metrics** – publish `AudioChunksReceived` and `InferenceLatency` using the `aws-embedded-metrics` library.
+* **Dead‑letter queue** – attach an DLQ to the inference SQS queue to surface malformed payloads.
+
+---
+
+## 6. Trade‑offs and when NOT to go serverless
+
+| Aspect | Serverless FastAPI | Dedicated EC2 / ECS |
+|--------|--------------------|---------------------|
+| **Cold start** | ~200 ms on first request (mitigated with provisioned concurrency) | Near‑zero if container stays warm |
+| **Maximum duration** | 15 min per invocation (cannot exceed) | Unlimited |
+| **Cost at low traffic** | Pay‑per‑invocation; often <$0.10/day | Fixed EC2 cost (e.g., t3.micro ~$8/mo) |
+| **Complex streaming** | Requires API GW WebSocket + DynamoDB for connection tracking | Native TCP/WebSocket sockets are trivial |
+| **Compliance** | S3 versioning + IAM policies give strong auditability | Same, but you control the OS and encryption keys |
+
+If your voice agent needs **continuous, long‑running streams** (e.g., a live transcription session lasting >10 minutes) or you must guarantee sub‑50 ms latency for each audio chunk, a **containerized service on ECS/Fargate** may be a better fit. Serverless shines when usage is bursty—common for personal assistants that are only active a few minutes per day.
+
+---
+
+## 7. Takeaway
+
+* **FastAPI + AWS Lambda** provides a low‑maintenance, cost‑effective entry point for open‑source voice agents like FreeFall or DeskDive.
+* Store raw audio in **S3** for replayability and compliance; use **SQS** to decouple the short‑lived WebSocket Lambda from the longer inference job.
+* **WebSocket API Gateway** + a DynamoDB‑backed connection table lets you push LLM responses back to the client without keeping the Lambda alive.
+* Be mindful of **cold‑start latency** and the 15‑minute execution limit – provisioned concurrency or a container‑based fallback can mitigate these constraints.
+* The pattern is reusable for any real‑time streaming use‑case (speech‑to‑text, video frame analysis, sensor telemetry) and fits neatly into the backend‑focused, production‑reliability mindset of this blog.
+
+Happy building!
