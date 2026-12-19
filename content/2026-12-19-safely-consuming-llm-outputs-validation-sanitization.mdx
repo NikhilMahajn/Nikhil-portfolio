@@ -1,0 +1,218 @@
+---
+title: "Safely consuming LLM outputs: validation and sanitization patterns for production backends"
+publishedAt: "2026-12-19"
+summary: "Practical techniques to validate, filter, and sanitize LLM responses in FastAPI services, avoiding hallucinations and security risks."
+---
+
+In recent weeks developers have voiced a growing frustration with raw LLM responses that are noisy, over‑talkative, or outright unsafe. The Hacker News thread "I don't want your Claude output" highlights how unchecked model text can drown downstream services in boilerplate, hallucinations, or even malicious payloads. When you expose an LLM behind a public API—whether it is DeepSeek‑v4.1‑Flash, Mistral 5 Nano, or any other model—you must treat the model as an external, unreliable component and apply the same rigor you would to any third‑party service.
+
+This post shows how to build a FastAPI endpoint that calls a model, validates the structure of the response with Pydantic, enforces a JSON schema, and runs a lightweight content filter before returning data to the caller. The patterns are language‑agnostic, but the examples use Python 3.11, FastAPI, and AWS Lambda (via Serverless Framework) because they align with my recent work on serverless LLM backends.
+
+---
+
+## Why LLM output hygiene matters
+
+1. **Hallucinations** – Models may invent field values or fabricate URLs that do not exist.
+2. **Injection attacks** – Unchecked text can contain SQL, shell, or HTML payloads that downstream services inadvertently execute.
+3. **Cost blow‑up** – Over‑verbose completions waste token budget and increase Lambda execution time.
+4. **Compliance** – Certain industries require that generated data conform to a predefined schema (e.g., medical codes, financial identifiers).
+
+Treating the model as a *trusted* source is a recipe for bugs that surface only in production. The safe‑by‑design approach is to **validate** the shape of the response, **sanitize** any free‑form text, and **fail fast** when expectations are not met.
+
+---
+
+## Pattern 1: Schema validation with Pydantic
+
+FastAPI already leans on Pydantic for request validation. The same mechanism can be re‑used for model responses. Define a strict output model that mirrors exactly what your application expects.
+
+```python
+from pydantic import BaseModel, Field, validator
+from typing import List
+
+class ProductInfo(BaseModel):
+    sku: str = Field(..., regex=r"^[A-Z0-9]{8}$")
+    name: str = Field(..., min_length=1, max_length=200)
+    price_usd: float = Field(..., gt=0)
+    tags: List[str] = []
+
+    @validator("tags", each_item=True)
+    def tag_must_be_alphanumeric(cls, v: str) -> str:
+        if not v.isalnum():
+            raise ValueError("tags must be alphanumeric")
+        return v
+```
+
+When the LLM returns JSON, deserialize it and feed it to the model:
+
+```python
+import json
+from pydantic import ValidationError
+
+raw = call_deepseek(prompt)  # returns a JSON string
+try:
+    data = json.loads(raw)
+    product = ProductInfo(**data)
+except (json.JSONDecodeError, ValidationError) as exc:
+    raise HTTPException(status_code=422, detail=str(exc))
+```
+
+If the model deviates—missing a field, wrong type, or a malformed SKU—the request fails with a clear 422 response. This pattern prevents downstream code from ever seeing malformed objects.
+
+---
+
+## Pattern 2: JSON‑Schema enforcement for dynamic payloads
+
+Sometimes the shape of the output cannot be captured by a static Pydantic class (e.g., a variable‑length list of steps). In those cases you can generate a JSON‑Schema at runtime and let a validator such as `jsonschema` enforce it.
+
+```python
+from jsonschema import validate, ValidationError as JSError
+
+product_schema = {
+    "type": "object",
+    "required": ["id", "steps"],
+    "properties": {
+        "id": {"type": "string", "pattern": "^[a-f0-9]{24}$"},
+        "steps": {
+            "type": "array",
+            "items": {"type": "string", "minLength": 1}
+        },
+        "metadata": {"type": "object", "additionalProperties": False},
+    },
+    "additionalProperties": False,
+}
+
+raw = call_mistral(prompt)
+try:
+    payload = json.loads(raw)
+    validate(instance=payload, schema=product_schema)
+except (json.JSONDecodeError, JSError) as exc:
+    raise HTTPException(status_code=422, detail=str(exc))
+```
+
+The `additionalProperties: false` guard ensures the model does not sneak extra keys that your downstream logic is not prepared to handle.
+
+---
+
+## Pattern 3: Content filters and safe completion
+
+Even when the structure is correct, the *content* can be problematic. A classic example is a model that returns a SQL snippet like `DROP TABLE users;`. To mitigate this, apply a lightweight content filter before the payload reaches any persistence layer.
+
+```python
+import re
+from html import escape
+
+SQL_BLACKLIST = [
+    r"(?i)\bDROP\b",
+    r"(?i)\bDELETE\b",
+    r"(?i)\bINSERT\b",
+    r"(?i)\bUPDATE\b",
+]
+
+def is_safe_sql(text: str) -> bool:
+    return not any(re.search(pattern, text) for pattern in SQL_BLACKLIST)
+
+def sanitize_html(text: str) -> str:
+    return escape(text)
+
+# Example usage inside the endpoint
+if not is_safe_sql(product.name):
+    raise HTTPException(status_code=400, detail="Potentially unsafe SQL detected in name field")
+
+product.name = sanitize_html(product.name)
+```
+
+For more sophisticated needs you can integrate a second, smaller “guard” model (e.g., a distilled Llama 3.1‑8B) that classifies the output as *safe* or *unsafe* before the main payload is accepted. The extra inference cost is usually negligible compared to the risk reduction.
+
+---
+
+## Putting it together in a FastAPI‑Lambda service
+
+Below is a minimal FastAPI app that runs on AWS Lambda via the Serverless Framework. It demonstrates the three patterns in a single endpoint that generates a product description using DeepSeek‑Flash.
+
+```yaml
+# serverless.yml (excerpt)
+service: llm‑output‑sanitizer
+provider:
+  name: aws
+  runtime: python3.11
+  timeout: 30
+functions:
+  generate:
+    handler: handler.main
+    events:
+      - httpApi:
+          path: /generate
+          method: post
+```
+
+```python
+# handler.py
+import os, json, httpx
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel, Field, validator
+from jsonschema import validate as js_validate, ValidationError as JSError
+from starlette.responses import JSONResponse
+
+app = FastAPI()
+
+class GenerateRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=500)
+
+class ProductInfo(BaseModel):
+    sku: str = Field(..., regex=r"^[A-Z0-9]{8}$")
+    name: str = Field(..., min_length=1, max_length=200)
+    price_usd: float = Field(..., gt=0)
+    tags: list[str] = []
+
+SQL_BLACKLIST = [r"(?i)\bDROP\b", r"(?i)\bDELETE\b", r"(?i)\bINSERT\b", r"(?i)\bUPDATE\b"]
+
+def is_safe_sql(text: str) -> bool:
+    return not any(re.search(p, text) for p in SQL_BLACKLIST)
+
+def sanitize_html(text: str) -> str:
+    return html.escape(text)
+
+DEESEEK_ENDPOINT = os.getenv("DEESEEK_ENDPOINT")
+DEESEEK_KEY = os.getenv("DEESEEK_API_KEY")
+
+async def call_deepseek(prompt: str) -> str:
+    async with httpx.AsyncClient() as client:
+        resp = await client.post(
+            DEESEEK_ENDPOINT,
+            headers={"Authorization": f"Bearer {DEESEEK_KEY}"},
+            json={"model": "deepseek-v4.1-flash", "messages": [{"role": "user", "content": prompt}], "max_tokens": 256},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return resp.json()["choices"][0]["message"]["content"]
+
+@app.post("/generate")
+async def generate(req: GenerateRequest):
+    raw = await call_deepseek(req.prompt)
+    try:
+        payload = json.loads(raw)
+        product = ProductInfo(**payload)
+    except (json.JSONDecodeError, ValidationError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+
+    # Content safety checks
+    if not is_safe_sql(product.name):
+        raise HTTPException(status_code=400, detail="Unsafe SQL detected in name field")
+    product.name = sanitize_html(product.name)
+
+    return JSONResponse(content=product.dict())
+```
+
+Deploy with `sls deploy`. The Lambda function will spin up, call DeepSeek‑Flash, validate the JSON, filter unsafe strings, and return a clean payload. Because validation happens *before* any database write, you avoid costly rollbacks.
+
+---
+
+## Takeaway
+
+* **Never trust raw LLM output.** Treat it as unstructured data that must be validated.
+* **Use Pydantic for fixed schemas** and `jsonschema` for flexible structures.
+* **Apply lightweight content filters** (regex blacklists, HTML escaping) and consider a guard model for higher‑risk domains.
+* **Fail fast** – return a 4xx error when validation or sanitization fails; do not let bad data propagate.
+* **Integrate these checks** into your existing FastAPI services and serverless deployments; the overhead is minimal compared to the risk of silent failures.
+
+By baking these patterns into your backend today, you protect downstream services, keep token costs under control, and maintain the reliability that engineering managers and hiring teams expect from production‑grade AI integrations.
