@@ -75,154 +75,205 @@
     }
   }
 
-  h3 code {
-    @apply !text-lg md:!text-xl;
-  }
-  
-  pre {
-    @apply !px-0 rounded-lg overflow-x-auto py-4
-  }
-   
-  pre [data-line] {
-    @apply px-4
-  }
-
-  code {
-    @apply text-sm md:text-base !leading-loose;
-  }
-  
-  pre > code {
-    counter-reset: line;
-  }
-  
+  /* Syntax highlighting colors from rehype-pretty-code */
   code[data-theme*=" "],
   code[data-theme*=" "] span {
     color: var(--shiki-light);
-    background-color: var(--shiki-light-bg);
   }
 
   .dark code[data-theme*=" "],
   .dark code[data-theme*=" "] span {
     color: var(--shiki-dark);
-    background-color: var(--shiki-dark-bg);
-  }
-  
-  code[data-line-numbers] {
-    counter-reset: line;
-  }
-  
-  code[data-line-numbers] > [data-line]::before {
-    counter-increment: line;
-    content: counter(line);
-    @apply inline-block w-4 mr-4 text-right text-gray-500;
-  }
- 
-  code {
-    counter-reset: line;
-  }
- 
-  code > [data-line]::before {
-  counter-increment: line;
-  content: counter(line);
- 
-  /* Other styling */
-  display: inline-block;
-  width: 1rem;
-  margin-right: 2rem;
-  text-align: right;
-  color: gray;
-}
- 
-code[data-line-numbers-max-digits="2"] > [data-line]::before {
-  width: 2rem;
-}
- 
-code[data-line-numbers-max-digits="3"] > [data-line]::before {
-  width: 3rem;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  html {
-    scroll-behavior: smooth;
-  }
-}
-
-@layer components {
-  .blog-prose {
-    @apply !text-[1.125rem] !leading-[1.75];
   }
 
-  .blog-prose :is(h2, h3, h4) {
-    @apply scroll-mt-24 font-semibold tracking-tight text-foreground;
+  @media (prefers-reduced-motion: no-preference) {
+    html {
+      scroll-behavior: smooth;
+    }
   }
 
-  .blog-prose h2 {
-    @apply !mt-14 !mb-4 !text-[1.6rem] !leading-snug !tracking-tight;
-  }
+  @layer components {
+    .blog-prose {
+      @apply max-w-none font-serif text-[1.1875rem] leading-[1.75] text-foreground/90;
+    }
 
-  .blog-prose h3 {
-    @apply !mt-10 !mb-3 !text-[1.25rem] !leading-snug !tracking-tight;
-  }
+    .blog-prose p {
+      @apply mb-6 text-pretty;
+    }
 
-  .blog-prose h4 {
-    @apply !mt-8 !mb-2 !text-[1.05rem] !leading-snug;
-  }
+    .blog-prose :is(h2, h3, h4) {
+      @apply scroll-mt-28 font-serif font-semibold tracking-tight text-foreground;
+    }
 
-  .blog-prose p,
-  .blog-prose li {
-    @apply text-pretty;
-  }
+    .blog-prose h2 {
+      @apply mb-4 mt-14 text-[1.7rem] leading-[1.2] sm:text-[1.9rem];
+    }
 
-  .blog-prose a {
-    @apply font-normal text-foreground underline decoration-muted-foreground/50 underline-offset-4;
-  }
+    .blog-prose h3 {
+      @apply mb-3 mt-10 text-[1.3rem] leading-snug;
+    }
 
-  .blog-prose a:hover {
-    @apply decoration-foreground;
-  }
+    .blog-prose h4 {
+      @apply mb-2 mt-8 text-[1.1rem] leading-snug;
+    }
 
-  .blog-prose blockquote {
-    @apply border-l-border font-normal not-italic text-muted-foreground;
-  }
+    .blog-prose :is(ul, ol) {
+      @apply mb-6 pl-6;
+    }
 
-  .blog-prose :not(pre) > code {
-    @apply rounded-md bg-muted px-1.5 py-0.5 text-[0.9em] font-normal text-foreground;
-  }
+    .blog-prose ul {
+      @apply list-disc;
+    }
 
-  .blog-prose :not(pre) > code::before,
-  .blog-prose :not(pre) > code::after {
-    content: none;
-  }
+    .blog-prose ol {
+      @apply list-decimal;
+    }
 
-  .blog-prose figure[data-rehype-pretty-code-figure] {
-    @apply my-7 overflow-hidden rounded-lg border border-border bg-muted/40;
-  }
+    .blog-prose li {
+      @apply mb-1.5 pl-1;
+    }
 
-  .blog-prose figure[data-rehype-pretty-code-figure] pre {
-    @apply my-0 overflow-x-auto py-4;
-  }
+    .blog-prose li::marker {
+      @apply text-muted-foreground;
+    }
 
-  .blog-prose figure[data-rehype-pretty-code-figure] code {
-    @apply bg-transparent p-0 text-sm leading-relaxed;
-  }
+    .blog-prose li > p {
+      @apply mb-2;
+    }
 
-  .blog-prose figure[data-rehype-pretty-code-figure] [data-line] {
-    @apply px-4;
-  }
+    .blog-prose a {
+      @apply break-words font-normal text-foreground underline decoration-muted-foreground/50 underline-offset-4 transition-colors hover:decoration-foreground;
+    }
 
-  .blog-prose hr {
-    @apply my-12 border-border;
-  }
+    .blog-prose strong {
+      @apply font-semibold text-foreground;
+    }
 
-  .blog-prose img {
-    @apply mx-auto rounded-lg border border-border;
-  }
+    .blog-prose blockquote {
+      @apply mb-8 border-l-2 border-foreground/20 pl-5 font-serif text-lg italic leading-relaxed text-muted-foreground;
+    }
 
-  .blog-prose table {
-    @apply w-full text-sm;
-  }
+    .blog-prose blockquote p {
+      @apply mb-0;
+    }
 
-  .blog-prose table :is(th, td) {
-    @apply px-3 py-2;
+    .blog-prose :not(pre) > code {
+      @apply rounded-md border border-border/70 bg-muted/60 px-1.5 py-0.5 font-mono text-[0.82em] font-normal text-foreground;
+    }
+
+    .blog-prose :not(pre) > code::before,
+    .blog-prose :not(pre) > code::after {
+      content: none;
+    }
+
+    .blog-prose > pre {
+      @apply mb-8 overflow-x-auto rounded-xl border border-border bg-muted/25 p-4 font-mono text-[0.9rem] leading-[1.7];
+    }
+
+    .blog-prose > pre:focus-visible {
+      @apply outline-none ring-2 ring-inset ring-ring;
+    }
+
+    .blog-prose > pre code {
+      @apply bg-transparent p-0 font-mono text-[0.9rem] leading-[1.7];
+    }
+
+    .blog-prose figure[data-rehype-pretty-code-figure] {
+      @apply relative mb-8 overflow-hidden rounded-xl border border-border bg-muted/25;
+    }
+
+    .blog-prose figure[data-rehype-pretty-code-figure]::before {
+      content: attr(data-language);
+      @apply block border-b border-border bg-muted/40 px-4 py-2 font-mono text-[0.7rem] leading-none text-muted-foreground;
+    }
+
+    .blog-prose
+      figure[data-rehype-pretty-code-figure]:not([data-language])::before {
+      display: none;
+    }
+
+    .blog-prose figure[data-rehype-pretty-code-figure] pre {
+      @apply my-0 overflow-x-auto py-4 font-mono text-[0.9rem] leading-[1.7];
+    }
+
+    .blog-prose figure[data-rehype-pretty-code-figure] pre:focus-visible {
+      @apply outline-none ring-2 ring-inset ring-ring;
+    }
+
+    .blog-prose figure[data-rehype-pretty-code-figure] code {
+      @apply bg-transparent p-0 font-mono text-[0.9rem] leading-[1.7];
+    }
+
+    .blog-prose figure[data-rehype-pretty-code-figure] [data-line] {
+      @apply px-4;
+    }
+
+    .blog-prose
+      figure[data-rehype-pretty-code-figure]
+      code[data-line-numbers] {
+      counter-reset: line;
+    }
+
+    .blog-prose
+      figure[data-rehype-pretty-code-figure]
+      code[data-line-numbers]
+      > [data-line]::before {
+      counter-increment: line;
+      content: counter(line);
+      @apply mr-4 inline-block w-4 text-right text-muted-foreground/60;
+    }
+
+    .blog-prose
+      figure[data-rehype-pretty-code-figure]
+      code[data-line-numbers-max-digits="2"]
+      > [data-line]::before {
+      width: 2rem;
+    }
+
+    .blog-prose
+      figure[data-rehype-pretty-code-figure]
+      code[data-line-numbers-max-digits="3"]
+      > [data-line]::before {
+      width: 3rem;
+    }
+
+    .blog-prose figure[data-rehype-pretty-code-figure] figcaption {
+      @apply mt-2 px-4 pb-3 text-center font-sans text-xs text-muted-foreground;
+    }
+
+    .blog-prose hr {
+      @apply my-12 border-border;
+    }
+
+    .blog-prose img {
+      @apply mx-auto mb-8 rounded-xl border border-border;
+    }
+
+    .blog-prose figcaption {
+      @apply mt-2 text-center font-sans text-sm text-muted-foreground;
+    }
+
+    .blog-prose table {
+      @apply mb-8 w-full border-collapse text-left font-sans text-[0.95rem] leading-relaxed;
+    }
+
+    .blog-prose thead {
+      @apply border-b border-border;
+    }
+
+    .blog-prose th {
+      @apply break-words px-3 py-2.5 align-bottom font-semibold text-foreground first:pl-0 last:pr-0;
+    }
+
+    .blog-prose tbody tr {
+      @apply border-b border-border/60;
+    }
+
+    .blog-prose tbody tr:last-child {
+      @apply border-b-0;
+    }
+
+    .blog-prose td {
+      @apply break-words px-3 py-2.5 align-top text-foreground/80 first:pl-0 last:pr-0;
+    }
   }
-}
