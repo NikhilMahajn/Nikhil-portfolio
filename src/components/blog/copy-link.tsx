@@ -36,7 +36,7 @@ export default function CopyLinkButton({ url }: { url: string }) {
       type="button"
       onClick={handleCopy}
       aria-live="polite"
-      className="inline-flex items-center gap-2 self-start rounded-full border border-border px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/25 hover:text-foreground sm:self-auto"
+      className="inline-flex items-center gap-2 rounded-full border border-border bg-background px-3.5 py-2 text-xs font-medium text-muted-foreground transition-colors hover:border-foreground/30 hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
     >
       {copied ? (
         <Check className="size-3.5" />
