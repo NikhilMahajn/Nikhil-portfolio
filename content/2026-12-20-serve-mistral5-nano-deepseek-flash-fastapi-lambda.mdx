@@ -1,0 +1,232 @@
+---
+title: "Serving Mistral 5 Nano and DeepSeek Flash with FastAPI on AWS Lambda"
+publishedAt: "2026-12-20"
+summary: "Learn how to run the new low‑latency Flash models in a serverless FastAPI backend on AWS Lambda, with practical tips on container packaging, cold‑start mitigation, and cost‑effective scaling."
+---
+
+Running cutting‑edge LLMs in a serverless environment used to be a niche trick, but the latest Flash‑optimized models—Mistral 5 Nano and DeepSeek v4.1‑Flash—are small enough to fit comfortably in a Lambda container while still delivering sub‑100 ms latency on a single CPU core. In this post I walk through a concrete, production‑ready setup:
+
+* package the model binaries with a FastAPI app in a Docker image suitable for Lambda;
+* mount the model on Amazon EFS to keep the image size low and enable rapid updates;
+* use provisioned concurrency to tame cold‑starts;
+* expose a simple `/generate` endpoint that streams token output.
+
+The goal is a reusable pattern you can drop into any backend that needs on‑demand inference without managing a fleet of EC2 instances.
+
+---
+
+## 1. Why serve Flash models on Lambda?
+
+Flash models are designed for maximum throughput on commodity hardware. Mistral 5 Nano ships at ~5 B parameters and DeepSeek Flash at ~7 B, both quantised to 4‑bit or 8‑bit formats. The result is a model that fits in ~2 GB of RAM and can run on the 3 GB memory limit of a standard Lambda function (the newer 10 GB tier is also available if you need headroom).
+
+* **Cost** – Lambda bills per‑invocation and per‑GB‑second, so you only pay when traffic arrives. For low‑to‑moderate query volume this is cheaper than a continuously‑running EC2 or SageMaker endpoint.
+* **Scalability** – Lambda automatically scales out to thousands of concurrent executions. Coupled with provisioned concurrency you get predictable latency even under bursty load.
+* **Operational simplicity** – No need to patch OS libraries or manage GPU drivers; the container image contains everything the inference code needs.
+
+Both model releases were announced this week ([Mistral 5 Nano announcement](https://mistral.ai/news/mistral-5/) and [DeepSeek‑Flash update](https://api-docs.deepseek.com/zh-cn/updates/)), generating a lot of buzz about using them in production services.
+
+---
+
+## 2. Packaging the model for Lambda
+
+### 2.1 Choose a container base
+
+AWS Lambda supports container images up to 10 GB, but keeping the image under 1 GB speeds up deployments. The official `public.ecr.aws/lambda/python:3.11` base image is a good starting point because it includes the Lambda runtime interface client (RIC) and is compatible with the Python 3.11 runtime.
+
+```dockerfile
+FROM public.ecr.aws/lambda/python:3.11 as builder
+
+# Install system deps needed by the quantised model runtime (e.g., libgomp)
+RUN yum install -y gcc gcc-c++ make && \
+    yum clean all && rm -rf /var/cache/yum
+
+# Install Python deps
+COPY requirements.txt .
+RUN python -m pip install --upgrade pip && \
+    pip install -r requirements.txt --target /opt/python
+
+# Copy the FastAPI app
+COPY app/ /opt/python/app/
+
+# Runtime stage – thin image
+FROM public.ecr.aws/lambda/python:3.11
+COPY --from=builder /opt/python /opt/python
+ENV PYTHONPATH=/opt/python
+
+# The Lambda entrypoint for FastAPI via the AWS‑provided adapter
+CMD ["app.handler"]
+```
+
+### 2.2 Keep the model off‑image with EFS
+
+Even a 2 GB model pushes the image size up, making deployments slower. The recommended pattern is to store the model files on an Amazon Elastic File System (EFS) mount that Lambda can access at runtime. This also lets you update the model without rebuilding the image.
+
+1. **Create an EFS file system** in the same VPC as your Lambda.
+2. **Add an access point** that restricts the Lambda to a specific directory, e.g., `/mnt/models`.
+3. **Attach the EFS to the function** via the Lambda console or SAM/Serverless Framework configuration.
+
+Your code will look for the model at `/mnt/models/mistral-nano` (or the DeepSeek path). If the directory is missing, raise a clear error so you know the mount failed.
+
+---
+
+## 3. FastAPI inference service
+
+Below is a minimal FastAPI app that loads the model lazily (on the first request) and streams token generation back to the client. The lazy load avoids unnecessary memory consumption during cold‑starts.
+
+```python
+# app/main.py
+import os
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel
+
+# Placeholder for the actual model class – replace with the library you use
+# For example, `from transformers import AutoModelForCausalLM, AutoTokenizer`
+class FlashModel:
+    def __init__(self, model_path: str):
+        # Load quantised weights, tokenizer, etc.
+        self.model_path = model_path
+        # Simulated heavy init
+        import time; time.sleep(2)
+    def generate(self, prompt: str, max_new_tokens: int = 128):
+        # Replace with real generation loop that yields tokens
+        for i in range(max_new_tokens):
+            yield f" token{i}"
+
+app = FastAPI()
+model: FlashModel | None = None
+
+MODEL_ROOT = os.getenv("MODEL_ROOT", "/mnt/models")
+MISTRAL_PATH = os.path.join(MODEL_ROOT, "mistral-nano")
+DEEPSEEK_PATH = os.path.join(MODEL_ROOT, "deepseek-flash")
+
+def load_model() -> FlashModel:
+    # Simple selector – in practice you may expose a query param to pick the model
+    if os.path.isdir(MISTRAL_PATH):
+        return FlashModel(MISTRAL_PATH)
+    if os.path.isdir(DEEPSEEK_PATH):
+        return FlashModel(DEEPSEEK_PATH)
+    raise FileNotFoundError("Model directory not found in EFS mount")
+
+@app.on_event("startup")
+async def startup_event():
+    global model
+    try:
+        model = load_model()
+    except Exception as e:
+        # Let the first request surface the error, but log for debugging
+        import logging; logging.error("Model load failed: %s", e)
+
+class GenerateRequest(BaseModel):
+    prompt: str
+    max_new_tokens: int = 64
+    model: str | None = None  # optional selector
+
+@app.post("/generate")
+async def generate(req: GenerateRequest, request: Request):
+    if model is None:
+        raise HTTPException(status_code=503, detail="Model not loaded")
+
+    def token_stream():
+        for token in model.generate(req.prompt, req.max_new_tokens):
+            yield token
+
+    return StreamingResponse(token_stream(), media_type="text/plain")
+```
+
+### 3.1 Lambda handler glue
+
+AWS provides a small adapter to run ASGI apps on Lambda. Install `aws-lambda-powertools` and `Mangum` (or the official `aws-lambda-fastapi` package) and expose a `handler` function.
+
+```python
+# app/handler.py
+from mangum import Mangum
+from .main import app
+
+handler = Mangum(app)
+```
+
+The `handler` is the entrypoint referenced in the Dockerfile (`CMD ["app.handler"]`).
+
+---
+
+## 4. Deploying with the Serverless Framework
+
+The Serverless Framework abstracts the EFS configuration and provisioned concurrency settings.
+
+```yaml
+service: flash-llm-api
+provider:
+  name: aws
+  runtime: python3.11
+  region: us-east-1
+  ecr:
+    images:
+      flash-image:
+        path: .
+        platform: linux/amd64
+functions:
+  inference:
+    image:
+      name: flash-image
+    memorySize: 3072  # 3 GB to give the model headroom
+    timeout: 30
+    efs:
+      arn: arn:aws:elasticfilesystem:us-east-1:123456789012:file-system/fs-abcdef12
+      localMountPath: /mnt/models
+    provisionedConcurrency: 5   # keep 5 warm containers
+    events:
+      - httpApi:
+          path: /generate
+          method: post
+```
+
+Run `sls deploy` and Serverless will push the image to ECR, create the Lambda, attach the EFS, and configure the HTTP API gateway.
+
+---
+
+## 5. Performance tuning
+
+### 5.1 Warm containers and provisioned concurrency
+
+Cold starts for a 2 GB container can take 1–2 seconds. Provisioned concurrency eliminates this at a modest cost (roughly the same as keeping a tiny EC2 instance idle). Start with 5‑10 warm instances; adjust based on observed latency.
+
+### 5.2 Batching requests
+
+If your traffic pattern consists of many short prompts, consider a tiny in‑process batcher that groups requests arriving within a 10 ms window before feeding them to the model. This can increase GPU‑free throughput by up to 30 %.
+
+### 5.3 Streaming vs. full response
+
+Streaming token output reduces perceived latency for the client and lets Lambda finish earlier if the client disconnects. The `StreamingResponse` example above demonstrates this.
+
+### 5.4 Monitoring
+
+Enable Lambda Insights and CloudWatch Logs to track:
+* **Duration** – aim for < 200 ms for a 64‑token generation.
+* **Memory usage** – ensure you stay below the allocated limit; increase to 4 GB if you see throttling.
+* **Concurrent executions** – watch the provisioned concurrency utilization.
+
+---
+
+## 6. Cost considerations
+
+| Component | Approx. monthly cost (USD) |
+|-----------|----------------------------|
+| Lambda invocations (1 M requests, 200 ms each, 3 GB) | $7.20 |
+| Provisioned concurrency (5 warm, 24 h) | $15.00 |
+| EFS storage (2 GB) | $0.30 |
+| Data transfer (outbound 10 GB) | $0.90 |
+
+Even with a modest provisioned pool, the total stays under $25 / month, dramatically cheaper than an always‑on t3.medium EC2 ($30 / month) that would be required for comparable latency.
+
+---
+
+## 7. Takeaways
+
+* **Flash‑optimised models are small enough for Lambda** – you can serve Mistral 5 Nano or DeepSeek Flash without provisioning GPUs.
+* **Use EFS to keep the container image lean** – updates become a simple file‑copy operation.
+* **Provisioned concurrency removes cold‑start pain** – a handful of warm containers give sub‑200 ms latency.
+* **Streaming responses improve UX and lower compute time** – the Lambda can finish as soon as the last token is sent.
+* **Cost stays low** – serverless pricing makes on‑demand inference affordable for most SaaS workloads.
+
+By following the pattern above you get a production‑grade inference endpoint that scales automatically, costs only when it’s used, and can be swapped out for newer Flash models as they appear. The same approach works for any quantised LLM that fits within the Lambda memory limits, giving you a flexible backend for AI‑powered services.
