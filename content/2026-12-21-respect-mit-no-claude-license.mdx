@@ -1,0 +1,204 @@
+---
+title: "Respecting the MIT+NO CLAUDE License in Your Backend LLM Service"
+publishedAt: "2026-12-21"
+summary: "A practical guide to handling the new MIT+NO CLAUDE (MITNC) license in backend services, with patterns, FastAPI examples, and CI checks to keep your AI stack compliant."
+---
+
+Backend developers building LLM‑powered APIs are used to dealing with model version upgrades, token limits, and latency tricks. A less obvious, but equally important, concern is licensing.  On 2026‑12‑21 a GitHub repository introduced the **MIT+NO CLAUDE (MITNC) license** – a permissive MIT‑style license that explicitly forbids the use of Anthropic’s Claude models in the licensed code [MITNC on GitHub](https://github.com/the-shop/mitnc).  If you are shipping a FastAPI or Django service that lets users pick a model, you now have a concrete engineering problem: how do you enforce a policy that Claude is never called, while keeping the rest of your stack flexible?
+
+---
+
+## 1. Understanding the MIT+NO CLAUDE license
+
+The MITNC license reads like a regular MIT license with a single additional clause:
+
+> *“The software may be used, copied, modified, merged, published, distributed, sublicensed, and/or sold **except** for any use of Anthropic’s Claude models.”*
+
+From a legal standpoint this is enforceable only if the license holder can demonstrate that Claude was actually used.  In practice the risk is two‑fold:
+
+1. **Accidental inclusion** – a developer pulls a dependency that internally calls Claude (e.g., a wrapper library) without noticing.
+2. **User‑driven misuse** – a public API accepts a model name from the client; a malicious client could request "claude‑v2" and you would be violating the license.
+
+Both scenarios are entirely preventable with a few disciplined backend patterns.
+
+---
+
+## 2. Architectural guardrails for model selection
+
+### 2.1 Centralised model registry
+
+Instead of allowing arbitrary strings from the request payload, expose a **whitelisted registry** that maps a stable identifier to an implementation class.  The registry lives in a single module, making it easy to audit.
+
+```python
+# app/models/registry.py
+from typing import Callable, Dict
+from .providers import OpenAIProvider, DeepSeekProvider, AnthropicProvider
+
+# NOTE: AnthropicProvider is deliberately omitted to stay MITNC‑compliant
+MODEL_REGISTRY: Dict[str, Callable[[], "BaseProvider"]] = {
+    "gpt-4o": lambda: OpenAIProvider(model="gpt-4o"),
+    "deepseek-v4.1-flash": lambda: DeepSeekProvider(model="deepseek-v4.1-flash"),
+    # "claude-v2": lambda: AnthropicProvider(model="claude-v2"),  # ← removed on purpose
+}
+
+def get_provider(name: str):
+    try:
+        return MODEL_REGISTRY[name]()
+    except KeyError as exc:
+        raise ValueError(f"Model '{name}' is not supported under the current license") from exc
+```
+
+Any new model must be added to `MODEL_REGISTRY` deliberately, and a code review is the natural place to verify licensing.
+
+### 2.2 Request‑level validation
+
+FastAPI makes request validation trivial with Pydantic.  By constraining the `model` field to an `Enum` derived from the registry keys you eliminate the chance of a rogue string slipping through.
+
+```python
+# app/schemas.py
+from enum import Enum
+from pydantic import BaseModel
+from .models.registry import MODEL_REGISTRY
+
+class AllowedModel(str, Enum):
+    # Dynamically generate enum members from the registry keys
+    __order__ = ','.join(MODEL_REGISTRY.keys())
+    for _k in MODEL_REGISTRY.keys():
+        locals()[_k.upper().replace('-', '_')] = _k
+
+class CompletionRequest(BaseModel):
+    prompt: str
+    model: AllowedModel
+    max_tokens: int = 256
+```
+
+FastAPI will now return a `422 Unprocessable Entity` before any code touches the LLM provider, guaranteeing that only whitelisted models are ever invoked.
+
+---
+
+## 3. Runtime enforcement with feature flags
+
+Even with a static whitelist, you may want to **toggle** model availability per‑environment (e.g., enable DeepSeek in production but not in staging).  A lightweight feature‑flag library such as `python-decouple` or `dynaconf` can read environment variables at startup.
+
+```python
+# app/config.py
+from decouple import config
+
+# Feature flag – set to "true" to enable DeepSeek, otherwise the endpoint returns 403
+ENABLE_DEEPSEEK = config("ENABLE_DEEPSEEK", default="false").lower() == "true"
+```
+
+Then guard the provider creation:
+
+```python
+# app/models/registry.py (excerpt)
+if name == "deepseek-v4.1-flash" and not ENABLE_DEEPSEEK:
+    raise PermissionError("DeepSeek is disabled in this environment")
+```
+
+Feature flags give you a **defense‑in‑depth** layer: even if a future dependency accidentally pulls Claude, the flag can block the call at runtime.
+
+---
+
+## 4. CI‑time checks – “no Claude” linting
+
+Static analysis can catch accidental imports of Anthropic‑specific packages.  Create a custom flake8 plugin (or a simple `grep`) that fails the build if any of the forbidden identifiers appear.
+
+```bash
+# .github/workflows/ci.yml (excerpt)
+- name: Lint for prohibited Claude usage
+  run: |
+    if grep -R "anthropic" app/; then
+      echo "❌ Anthropic imports detected – violates MIT+NO CLAUDE license"
+      exit 1
+    fi
+```
+
+Combine this with a **dependency‑audit** step that scans `requirements.txt` for known Anthropic packages:
+
+```yaml
+- name: Check dependencies
+  run: |
+    prohibited=$(pipdeptree --freeze | grep -i anthropic || true)
+    if [ -n "$prohibited" ]; then
+      echo "❌ Prohibited dependency found: $prohibited"
+      exit 1
+    fi
+```
+
+These checks run on every pull request, ensuring the codebase never drifts into non‑compliant territory.
+
+---
+
+## 5. End‑to‑end example: a FastAPI LLM gateway compliant with MITNC
+
+Below is a minimal, production‑ready FastAPI service that respects the MIT+NO CLAUDE license.  It demonstrates the three layers described above: a static whitelist, request validation, and runtime feature flags.
+
+```python
+# main.py
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from app.schemas import CompletionRequest, AllowedModel
+from app.models.registry import get_provider
+from app.config import ENABLE_DEEPSEEK
+
+app = FastAPI(title="MITNC‑Compliant LLM Gateway")
+
+@app.post("/v1/completions")
+async def completions(req: CompletionRequest):
+    # Guard against disabled models at runtime
+    if req.model == AllowedModel.DEEPSEEK_V4_1_FLASH and not ENABLE_DEEPSEEK:
+        raise HTTPException(status_code=403, detail="DeepSeek is disabled in this environment")
+
+    try:
+        provider = get_provider(req.model.value)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
+    response = await provider.complete(prompt=req.prompt, max_tokens=req.max_tokens)
+    return {"model": req.model, "completion": response}
+
+if __name__ == "__main__":
+    uvicorn.run(app, host="0.0.0.0", port=8000)
+```
+
+### Deployment on AWS Lambda (serverless)
+
+The same code can be packaged with **Mangum** to run on AWS Lambda, keeping the existing serverless FastAPI pipeline you already use for voice agents or other LLM services.
+
+```python
+# lambda_handler.py
+from mangum import Mangum
+from main import app
+
+handler = Mangum(app)
+```
+
+Add the following to your `sam.yaml` (or Serverless Framework) to expose the endpoint via API Gateway.  No additional code changes are required – the licensing guardrails travel with the function.
+
+---
+
+## 6. Auditing and documentation
+
+Even with technical safeguards, a clear **policy document** is essential.  Publish a `LICENSE_COMPLIANCE.md` in the repo that:
+
+* Lists prohibited models (Claude variants).
+* Describes the whitelist process and who owns it.
+* Outlines the CI checks and how to update them.
+* Provides a contact for legal questions.
+
+When a new model is considered, the review checklist should include a licensing step: *“Does this model violate MIT+NO CLAUDE? – Yes/No”.*  This makes compliance a conscious decision rather than an after‑thought.
+
+---
+
+## 7. Takeaways
+
+* **MIT+NO CLAUDE is a real constraint** – it blocks any use of Anthropic’s Claude models, and the penalty is a license breach.
+* **Three‑layer defense** – static whitelist, request‑level validation, and runtime feature flags keep accidental usage out of production.
+* **CI linting and dependency audits** catch violations before they reach the repo.
+* **FastAPI + Mangum** lets you ship a serverless gateway without extra overhead while staying compliant.
+* **Document the policy** so the entire team shares responsibility for licensing compliance.
+
+By embedding these patterns into the core of your backend, you protect your project from inadvertent license violations and keep the focus on delivering reliable, performant AI services.
