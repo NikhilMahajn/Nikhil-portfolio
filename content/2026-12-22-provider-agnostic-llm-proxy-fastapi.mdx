@@ -1,0 +1,294 @@
+---
+title: "Building a Provider‑Agnostic LLM Proxy with FastAPI for Easy Model Swaps"
+publishedAt: "2026-12-22"
+summary: "A step‑by‑step FastAPI proxy that abstracts Anthropic, OpenAI and self‑hosted LLMs, handling tokenization, streaming, and licensing concerns."
+---
+
+When a project relies on a single commercial LLM provider, any change in pricing, policy, or licensing can force a costly rewrite. The recent Hacker News discussions around Anthropic – from concerns about scientific freedom [[3](https://twitter.com/mark_k/status/2134189805395120497)] to the "Goodbye, Anthropic" sentiment [[11](https://verne.sh/goodbye-anthropic/)] – highlight how quickly the landscape can shift. At the same time, developers are running into practical roadblocks like token‑streaming restrictions ("I can't give you that tokenizer" [[8](https://claude.ai/share/0d902ed2-54a7-4197-9558-4317fb8ca8b1)]) and outright refusal to accept Claude outputs [[9](https://news.ycombinator.com/item?id=50927814)].
+
+A provider‑agnostic proxy isolates the rest of your backend from these upstream quirks. It lets you:
+
+* Switch from Anthropic to OpenAI, a local FastAPI‑served model, or any future vendor with a single configuration change.
+* Enforce licensing rules such as the MIT+NO CLAUDE License (MITNC‑1.0) by blocking calls to disallowed endpoints [[6](https://github.com/the-shop/mitnc)], [[14](https://github.com/the-shop/mitnc)].
+* Uniformly handle streaming, tokenization, and error translation so downstream services see a stable API.
+
+Below is a practical implementation using FastAPI, HTTPX, and optional deployment on AWS Lambda. The code is deliberately minimal – you can drop it into an existing repo and extend it as needed.
+
+---
+
+## 1. High‑Level Architecture
+
+```
++-------------------+        +-------------------+        +-------------------+
+|   Client (Web/   |  HTTP  |   FastAPI Proxy   |  HTTP  |   Provider API    |
+|   Mobile, CLI)   | <----> |   (Lambda/EC2)   | <----> | (Anthropic, OpenAI,
+|                   |        |                   |        |  Local FastAPI, …) |
++-------------------+        +-------------------+        +-------------------+
+```
+
+* **Client** – any consumer that expects a JSON‑based chat completion endpoint.
+* **FastAPI Proxy** – the only piece you own. It validates requests, selects a provider, rewrites payloads, and streams responses back.
+* **Provider API** – the actual LLM service. The proxy knows how to translate its own canonical schema to the provider’s native schema.
+
+### Why a proxy?
+* **Licensing guardrails** – Central point to reject calls to disallowed services (e.g., Anthropic if you adopt MITNC‑1.0).
+* **Feature parity** – Different vendors expose slightly different parameters (temperature, max_tokens, stop). The proxy normalises them.
+* **Observability** – Capture latency, token usage, and error rates in one place.
+* **Future‑proofing** – Adding a new model is a matter of implementing a small adapter class.
+
+---
+
+## 2. Core Design – Provider Adapters
+
+The proxy defines a tiny interface that each provider must implement:
+
+```python
+# adapters/base.py
+from abc import ABC, abstractmethod
+from typing import AsyncIterator, Dict, Any
+
+class LLMProvider(ABC):
+    """Common contract for all LLM back‑ends."""
+
+    @abstractmethod
+    async def chat(self, messages: list[dict[str, str]], **options: Any) -> AsyncIterator[dict]:
+        """Yield streaming chunks in the canonical format.
+        Each chunk must contain at least `content` and optionally `role`.
+        """
+        ...
+```
+
+### 2.1 Anthropic Adapter (blocked by MITNC)
+
+```python
+# adapters/anthropic.py
+import os, httpx
+from .base import LLMProvider
+
+class AnthropicProvider(LLMProvider):
+    def __init__(self):
+        self.api_key = os.getenv("ANTHROPIC_API_KEY")
+        self.client = httpx.AsyncClient(base_url="https://api.anthropic.com")
+        # MITNC‑1.0 forbids Anthropic usage – raise early if the env var is present.
+        if os.getenv("MITNC_ENFORCE") == "1":
+            raise RuntimeError("Anthropic usage blocked by MITNC‑1.0 policy")
+
+    async def chat(self, messages, **options):
+        payload = {
+            "model": "claude-3-sonnet-20240229",
+            "messages": messages,
+            **options,
+        }
+        async with self.client.stream("POST", "/v1/messages", json=payload, headers={"x-api-key": self.api_key, "anthropic-version": "2023-06-01"}) as resp:
+            async for line in resp.aiter_lines():
+                if line.startswith("data:"):
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = httpx.Response(200, content=data).json()
+                    yield {"content": chunk.get("completion", ""), "role": "assistant"}
+```
+
+The constructor raises if the environment variable `MITNC_ENFORCE` is set, satisfying the licensing guardrail discussed in the MITNC repository [[6](https://github.com/the-shop/mitnc)].
+
+### 2.2 OpenAI Adapter (fallback)
+
+```python
+# adapters/openai.py
+import os, httpx
+from .base import LLMProvider
+
+class OpenAIProvider(LLMProvider):
+    def __init__(self):
+        self.api_key = os.getenv("OPENAI_API_KEY")
+        self.client = httpx.AsyncClient(base_url="https://api.openai.com")
+
+    async def chat(self, messages, **options):
+        payload = {
+            "model": "gpt-4o-mini",
+            "messages": messages,
+            **options,
+            "stream": True,
+        }
+        async with self.client.stream("POST", "/v1/chat/completions", json=payload, headers={"Authorization": f"Bearer {self.api_key}"}) as resp:
+            async for line in resp.aiter_lines():
+                if line.startswith("data:"):
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = httpx.Response(200, content=data).json()
+                    delta = chunk["choices"][0]["delta"]
+                    yield {"content": delta.get("content", ""), "role": delta.get("role", "assistant")}
+```
+
+### 2.3 Local FastAPI Model Adapter (e.g., a small open‑source LLM served elsewhere)
+
+```python
+# adapters/local.py
+import httpx
+from .base import LLMProvider
+
+class LocalProvider(LLMProvider):
+    def __init__(self, endpoint: str = "http://localhost:8001/v1/chat/completions"):
+        self.client = httpx.AsyncClient()
+        self.endpoint = endpoint
+
+    async def chat(self, messages, **options):
+        payload = {"messages": messages, **options, "stream": True}
+        async with self.client.stream("POST", self.endpoint, json=payload) as resp:
+            async for line in resp.aiter_lines():
+                if line.startswith("data:"):
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    chunk = httpx.Response(200, content=data).json()
+                    yield {"content": chunk["choices"][0]["delta"].get("content", ""), "role": "assistant"}
+```
+
+---
+
+## 3. FastAPI Proxy Implementation
+
+```python
+# main.py
+import os
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import StreamingResponse
+from typing import AsyncIterator
+
+from adapters.anthropic import AnthropicProvider
+from adapters.openai import OpenAIProvider
+from adapters.local import LocalProvider
+
+app = FastAPI(title="LLM Proxy")
+
+# Provider selection logic – driven by an env var or request header.
+PROVIDERS = {
+    "anthropic": AnthropicProvider,
+    "openai": OpenAIProvider,
+    "local": LocalProvider,
+}
+
+DEFAULT_PROVIDER = os.getenv("DEFAULT_PROVIDER", "openai")
+
+def get_provider(name: str | None) -> LLMProvider:
+    cls = PROVIDERS.get(name or DEFAULT_PROVIDER)
+    if not cls:
+        raise HTTPException(status_code=400, detail="Unsupported provider")
+    return cls()
+
+@app.post("/v1/chat/completions")
+async def chat_completion(request: Request):
+    body = await request.json()
+    messages = body.get("messages")
+    if not messages:
+        raise HTTPException(status_code=422, detail="'messages' field required")
+
+    # Optional header "X-Provider" lets callers pick a backend.
+    provider_name = request.headers.get("x-provider")
+    provider = get_provider(provider_name)
+
+    # Forward any extra options (temperature, max_tokens, …) directly.
+    options = {k: v for k, v in body.items() if k not in {"messages", "stream"}}
+
+    async def stream() -> AsyncIterator[bytes]:
+        async for chunk in provider.chat(messages, **options):
+            # Convert to the canonical OpenAI‑style streaming format.
+            data = {"choices": [{"delta": {"content": chunk["content"], "role": chunk.get("role", "assistant")}}]}
+            yield f"data: {json.dumps(data)}\n\n".encode()
+        yield b"data: [DONE]\n\n"
+
+    return StreamingResponse(stream(), media_type="text/event-stream")
+```
+
+### 3.1 Handling Tokenizer Restrictions
+
+Some providers (Claude) refuse to expose their tokenizer via an API, which can break downstream token‑counting logic [[8](https://claude.ai/share/0d902ed2-54a7-4197-9558-4317fb8ca8b1)]. The proxy can mitigate this by:
+1. **Pre‑computing token counts** using a local tokenizer library (e.g., `tiktoken` for OpenAI‑compatible models) before forwarding the request.
+2. **Adding a `token_count` field** to the response metadata so callers don’t need the provider’s tokenizer.
+
+```python
+import tiktoken
+
+def count_tokens(messages: list[dict]) -> int:
+    enc = tiktoken.get_encoding("cl100k_base")
+    total = 0
+    for m in messages:
+        total += len(enc.encode(m["content"]))
+    return total
+```
+
+Insert the count into the streaming payload’s `usage` object if the client requested it.
+
+---
+
+## 4. Deploying to AWS Lambda (optional)
+
+Serverless deployment keeps costs low for sporadic traffic. The `Mangum` adapter turns a FastAPI app into a Lambda handler.
+
+```python
+# lambda_handler.py
+from mangum import Mangum
+from main import app
+
+handler = Mangum(app)
+```
+
+**Key considerations**:
+* **Cold start** – keep the provider clients lightweight; instantiate them lazily (as shown) rather than at import time.
+* **Payload size** – Lambda’s max response size for streaming is 6 MiB; for longer generations you may need to proxy through S3 or a WebSocket API.
+* **IAM permissions** – grant the function read‑only access to any secret manager storing API keys and, if you block Anthropic, a policy that denies `secretsmanager:GetSecretValue` for the Anthropic key.
+
+Deploy with the Serverless Framework or AWS SAM. Example `serverless.yml` snippet:
+
+```yaml
+service: llm-proxy
+provider:
+  name: aws
+  runtime: python3.12
+  environment:
+    DEFAULT_PROVIDER: openai
+    MITNC_ENFORCE: "1"
+functions:
+  api:
+    handler: lambda_handler.handler
+    events:
+      - httpApi:
+          path: /v1/chat/completions
+          method: post
+```
+
+---
+
+## 5. Observability & Error Handling
+
+1. **Structured logging** – Emit JSON logs with fields `provider`, `model`, `duration_ms`, `tokens_in`, `tokens_out`.
+2. **Metrics** – Push counters to CloudWatch or Prometheus via the `aws-embedded-metrics` library.
+3. **Error translation** – Different providers use distinct error schemas. The proxy normalises them to a common shape:
+
+```json
+{ "error": { "code": "invalid_request", "message": "..." } }
+```
+
+This prevents downstream services from having to branch on provider‑specific status codes.
+
+---
+
+## 6. Security Checklist
+
+* **Validate input** – Reject overly large `messages` arrays (e.g., > 100 entries) to avoid DoS.
+* **Rate‑limit per‑client** – Use API Gateway throttling or a Redis token bucket.
+* **Sanitize outputs** – Even with a proxy, LLMs can hallucinate unsafe content. Apply the same sanitisation patterns you described in your earlier post on LLM output validation [[3](https://news.ycombinator.com/item?id=50927980)].
+* **License enforcement** – The `MITNC_ENFORCE` flag shown earlier ensures the proxy aborts any attempt to call Anthropic, aligning with the MIT+NO CLAUDE license requirements [[6](https://github.com/the-shop/mitnc)].
+
+---
+
+## 7. Takeaways
+
+* A thin FastAPI proxy isolates your application from volatile LLM provider policies and licensing constraints.
+* Provider adapters keep the codebase modular; adding a new model is a matter of implementing a handful of methods.
+* Centralising token counting, streaming translation, and error handling reduces duplication across services.
+* Deploying on AWS Lambda gives you pay‑as‑you‑go economics while still supporting streaming, provided you respect payload limits.
+* Enforcing licensing rules (e.g., MITNC‑1.0) is straightforward when the proxy is the sole outbound gateway for LLM traffic.
+
+By adopting this pattern, teams can stay agile, keep compliance under control, and avoid costly rewrites when the LLM ecosystem shifts again.
