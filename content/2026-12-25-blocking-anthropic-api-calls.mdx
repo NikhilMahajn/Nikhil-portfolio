@@ -1,0 +1,179 @@
+---
+title: "Blocking Anthropic API Calls in FastAPI and AWS Edge"
+publishedAt: "2026-12-25"
+summary: "A practical guide to detecting and blocking Anthropic LLM traffic from your FastAPI services and at the edge with AWS WAF, keeping your stack compliant with the MIT+NO CLAUDE license."
+---
+
+In recent weeks the community has been buzzing about the MIT+NO CLAUDE (MITNC‑1.0) license and the desire to block Anthropic API calls from production services.  One of the most up‑voted signals this week is a GitHub repo that ships a simple rule‑set for "Block Anthropic traffic from your websites" [Source](https://github.com/LEXUGE/robotic).  If you run a FastAPI backend on AWS and want to stay on the right side of the license while keeping your infrastructure clean, you need a layered approach:
+
+* **Application‑level filtering** – a FastAPI middleware that inspects outgoing HTTP requests and drops any call to an Anthropic endpoint.
+* **Edge‑level blocking** – an AWS WAF rule (or CloudFront function) that stops inbound requests that attempt to reach Anthropic domains.
+* **Observability** – logging and metrics so you know what you blocked and why.
+
+Below is a step‑by‑step guide that shows how to implement each layer, the trade‑offs involved, and when you might decide not to block at all.
+
+---
+
+## Why block Anthropic traffic?
+
+The MIT+NO CLAUDE license explicitly forbids using the licensed code with Anthropic‑hosted models.  For many teams the simplest way to stay compliant is to **prevent any network traffic that reaches Anthropic's public endpoints** (`api.anthropic.com`, `*.anthropic.com`).  Blocking at the edge saves you from accidental leaks in CI pipelines, background jobs, or third‑party libraries that silently call the API.  It also gives you a clear audit trail: every blocked request appears in CloudWatch logs, making compliance reporting straightforward.
+
+---
+
+## Implementing request filtering in FastAPI
+
+FastAPI does not ship a built‑in HTTP client, but most projects use **httpx** for outbound calls.  By wrapping the client in a small helper you can reject any request that targets an Anthropic host.
+
+```python
+import httpx
+from urllib.parse import urlparse
+
+ANTRHOPIC_HOSTS = {'api.anthropic.com', 'anthropic.com'}
+
+class SafeHttpClient:
+    def __init__(self, *args, **kwargs):
+        self._client = httpx.AsyncClient(*args, **kwargs)
+
+    async def request(self, method: str, url: str, **kwargs):
+        host = urlparse(url).hostname or ''
+        if any(host.endswith(anth) for anth in ANTRHOPIC_HOSTS):
+            raise RuntimeError(f'Blocked request to disallowed host: {host}')
+        return await self._client.request(method, url, **kwargs)
+
+    async def get(self, url: str, **kwargs):
+        return await self.request('GET', url, **kwargs)
+
+    async def post(self, url: str, **kwargs):
+        return await self.request('POST', url, **kwargs)
+```
+
+You can inject this client into your FastAPI routes via **Depends**:
+
+```python
+from fastapi import Depends, FastAPI, HTTPException
+
+app = FastAPI()
+
+async def get_http_client() -> SafeHttpClient:
+    return SafeHttpClient()
+
+@app.post('/summarize')
+async def summarize(text: str, client: SafeHttpClient = Depends(get_http_client)):
+    try:
+        resp = await client.post('https://api.anthropic.com/v1/complete', json={
+            'prompt': text,
+            'max_tokens': 200,
+        })
+    except RuntimeError as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+    return resp.json()
+```
+
+### Logging blocked attempts
+
+Add a simple logger so you have an audit trail inside the application:
+
+```python
+import logging
+logger = logging.getLogger('anthropic-blocker')
+
+class SafeHttpClient:
+    # ... previous code ...
+    async def request(self, method: str, url: str, **kwargs):
+        host = urlparse(url).hostname or ''
+        if any(host.endswith(anth) for anth in ANTRHOPIC_HOSTS):
+            logger.warning('Blocked outbound request to %s', host)
+            raise RuntimeError(f'Blocked request to disallowed host: {host}')
+        return await self._client.request(method, url, **kwargs)
+```
+
+Configure the logger in `uvicorn` or your container's logging driver to ship to CloudWatch or Loki.
+
+---
+
+## Edge‑level blocking with AWS WAF and CloudFront
+
+Application‑level checks are great, but they only protect code that runs inside your service.  A rogue developer could spin up a separate Lambda, a CI job, or a mis‑configured cron that bypasses the FastAPI client.  Placing a **WAF rule** in front of your API Gateway or CloudFront distribution stops those calls before they even hit your compute.
+
+### 1. Create a Web ACL
+
+```bash
+aws wafv2 create-web-acl \
+  --name "BlockAnthropic" \
+  --scope REGIONAL \
+  --default-action Allow={} \
+  --visibility-config SampledRequestsEnabled=true,CloudWatchMetricsEnabled=true,MetricName=BlockAnthropic
+```
+
+### 2. Add a string‑match rule for disallowed domains
+
+```bash
+aws wafv2 create-rule-group \
+  --name "AnthropicDomainBlock" \
+  --scope REGIONAL \
+  --capacity 10 \
+  --rules '[{"Name":"BlockAnthropicHosts","Priority":1,"Statement":{"ByteMatchStatement":{"SearchString":"api.anthropic.com","FieldToMatch":{"UriPath":{}},"TextTransformations":[{"Priority":0,"Type":"NONE"}],"PositionalConstraint":"CONTAINS"}},"Action":{"Block":{}},"VisibilityConfig":{"SampledRequestsEnabled":true,"CloudWatchMetricsEnabled":true,"MetricName":"BlockAnthropicHosts"}}]' \
+  --visibility-config SampledRequestsEnabled=true,CloudWatchMetricsEnabled=true,MetricName=AnthropicDomainBlock
+```
+
+Attach the rule group to the Web ACL:
+
+```bash
+aws wafv2 associate-web-acl \
+  --web-acl-arn arn:aws:wafv2:us-east-1:123456789012:regional/webacl/BlockAnthropic/abcd1234-5678-90ab-cdef-EXAMPLE11111 \
+  --resource-arn arn:aws:apigateway:us-east-1::/restapis/xyz123/stages/prod
+```
+
+### 3. Verify the block
+
+Send a test request through `curl`:
+
+```bash
+curl -X POST https://your-api.example.com/summarize \
+  -H 'Content-Type: application/json' \
+  -d '{"text":"Hello"}'
+```
+
+If the request body (or a downstream Lambda) tries to contact `https://api.anthropic.com/...`, WAF will return **403 Forbidden** before the request reaches your FastAPI container.
+
+### 4. Optional: CloudFront Function for DNS‑level block
+
+For static assets or non‑API subdomains you can use a lightweight CloudFront Function that rewrites the request URL to a 403 page when the `Host` header matches an Anthropic domain.  The function runs at edge locations, adding negligible latency.
+
+```javascript
+function handler(event) {
+    var request = event.request;
+    var host = request.headers.host.value;
+    if (host.endsWith('anthropic.com')) {
+        return {statusCode: 403, statusDescription: 'Forbidden'};
+    }
+    return request;
+}
+```
+
+Deploy via the console or the AWS CLI.
+
+---
+
+## Trade‑offs and when not to block
+
+| Aspect | Application‑level middleware | Edge‑level WAF |
+|--------|------------------------------|----------------|
+| **Coverage** | Only code that uses the wrapped client. | All inbound traffic, regardless of language or runtime. |
+| **Latency** | Negligible (async check). | Milliseconds added by WAF evaluation; usually invisible. |
+| **Complexity** | Simple Python code, easy to test locally. | Requires IAM permissions, Terraform/CloudFormation, and monitoring of rule capacity. |
+| **False positives** | May block legitimate third‑party services that share the same domain pattern. | Strict domain match reduces false positives, but sub‑domains could slip through if not listed. |
+| **Auditability** | Logs in application log stream. | CloudWatch metrics and sampled requests provide a unified view. |
+
+If your service is **purely internal** and you have a CI pipeline that guarantees no Anthropic calls, you might skip the edge rule to reduce operational overhead.  However, the cost of an extra WAF rule is modest (a few dollars per month) and the risk of non‑compliance can be far higher.
+
+---
+
+## Takeaway
+
+* **Start with a thin FastAPI wrapper** (`SafeHttpClient`) that raises early on disallowed hosts and logs the attempt.
+* **Add an AWS WAF rule** that blocks outbound traffic to `*.anthropic.com` at the edge, giving you a safety net for any stray process.
+* **Monitor** both the application logs and WAF CloudWatch metrics; set up an alarm if the block count spikes, which could indicate a mis‑configured dependency.
+* **Document** the list of blocked domains in your repo's `SECURITY.md` so new contributors understand the policy.
+
+By combining application‑level guards with edge‑level enforcement you get defense‑in‑depth without sacrificing performance.  The approach works for any disallowed third‑party API—swap the host list and you have a reusable compliance pattern for your backend services.
