@@ -1,0 +1,240 @@
+---
+title: "Hardening Serverless FastAPI Backends Against Supply‑Chain Attacks"
+publishedAt: "2026-12-30"
+summary: "Practical steps to make FastAPI services on AWS Lambda reproducible, signed, and attested, reducing risk from malicious dependencies."
+---
+
+Serverless architectures let developers ship code to production in minutes, but the speed comes with a hidden cost: the build pipeline and third‑party dependencies become a large attack surface. The recent disclosure that an Anthropic engineer allegedly embedded a trojan in Claude Desktop [1](https://twitter.com/addyosmani/status/2137276318526148657) and Google's report of unauthorized exfiltration from a testing environment [2](https://blog.google/innovation-and-ai/technology/safety-security/unauthorized-exfiltration-testing-environment/) demonstrate that supply‑chain compromises are no longer hypothetical. In this post I’ll walk through concrete measures you can apply to a FastAPI service deployed on AWS Lambda to make the build reproducible, the artifact verifiable, and the runtime attested.
+
+---
+
+## 1. Why supply‑chain threats matter for serverless backends
+
+Serverless functions are typically built in a CI/CD job, packaged as a ZIP, and uploaded to Lambda. The ZIP contains the compiled code, a virtual environment (or Lambda layer), and sometimes native binaries. If any of those artifacts are tampered with—whether by a malicious upstream package, a compromised CI runner, or an insider—the function will execute the malicious code with the same IAM permissions you granted it.
+
+Two key properties make serverless especially vulnerable:
+
+* **Ephemeral environments** – you rarely SSH into a Lambda container, so you rely on the build artifact being correct.
+* **Broad IAM roles** – many Lambdas are given broad permissions (e.g., `AWSLambdaFullAccess`) for convenience, amplifying the impact of a compromised function.
+
+The Anthropic trojan story is a reminder that even trusted internal teams can introduce backdoors. The Google exfiltration case shows that a testing environment, often less hardened than production, can become a data‑leak vector. Applying hardening practices to your production pipeline mitigates both scenarios.
+
+---
+
+## 2. Reproducible builds and artifact signing
+
+### 2.1 Pinning dependencies and using deterministic builds
+
+Start by pinning every Python dependency to an exact version in `requirements.txt` and lock the hash of each wheel using `pip hash`. Example:
+
+```bash
+# requirements.txt
+fastapi==0.110.0 \
+    --hash=sha256:3a5f9c1c2e...\
+uvicorn[standard]==0.24.0 \
+    --hash=sha256:e7c9a1d5b9...
+# Add all third‑party libraries the same way
+```
+
+Run `pip download -r requirements.txt -d wheels/` in a clean Docker container to ensure the same wheels are used every time.
+
+### 2.2 Building the Lambda package in a container
+
+A reproducible Dockerfile eliminates host‑specific differences:
+
+```Dockerfile
+FROM public.ecr.aws/lambda/python:3.11 AS builder
+WORKDIR /app
+
+# Copy lock files
+COPY requirements.txt .
+COPY wheels/ ./wheels/
+
+# Install exact wheels into /opt/python (Lambda layer layout)
+RUN pip install \
+    --no-index \
+    --find-links ./wheels \
+    -t /opt/python \
+    -r requirements.txt
+
+# Bundle the FastAPI app code (read‑only copy)
+COPY src/ ./src/
+
+# Create a zip for the Lambda layer
+RUN cd /opt && zip -r9 /tmp/layer.zip .
+# Create a zip for the function code
+RUN cd /app && zip -r9 /tmp/function.zip src/
+
+# Export both artifacts
+FROM scratch AS export
+COPY --from=builder /tmp/layer.zip /artifacts/layer.zip
+COPY --from=builder /tmp/function.zip /artifacts/function.zip
+```
+
+Running `docker build -t fastapi-lambda . && docker run --rm -v $(pwd)/artifacts:/artifacts fastapi-lambda` yields two deterministic ZIP files.
+
+### 2.3 Signing the artifacts
+
+Use OpenSSL to generate a signing key pair (store the private key in a secure secret manager) and sign the ZIPs:
+
+```bash
+# Generate a key (once)
+openssl genpkey -algorithm RSA -out private_key.pem -pkeyopt rsa_keygen_bits:4096
+openssl rsa -pubout -in private_key.pem -out public_key.pem
+
+# Sign the layer ZIP
+openssl dgst -sha256 -sign private_key.pem -out layer.zip.sig artifacts/layer.zip
+# Sign the function ZIP
+openssl dgst -sha256 -sign private_key.pem -out function.zip.sig artifacts/function.zip
+```
+
+Upload the ZIPs and their `.sig` files to S3. Store the public key alongside them (or embed it in your deployment script). During deployment, verify the signatures before publishing:
+
+```python
+import subprocess, pathlib
+
+def verify(sig_path, file_path, pub_key_path):
+    result = subprocess.run([
+        "openssl", "dgst", "-sha256", "-verify", pub_key_path,
+        "-signature", sig_path, file_path
+    ], capture_output=True, text=True)
+    return "Verified OK" in result.stdout
+
+assert verify('layer.zip.sig', 'layer.zip', 'public_key.pem')
+assert verify('function.zip.sig', 'function.zip', 'public_key.pem')
+```
+
+Only after successful verification do you call `aws lambda update-function-code`.
+
+---
+
+## 3. Runtime attestation with Lambda extensions
+
+Even with signed artifacts, a compromised CI runner could inject a backdoor after the signature step. Runtime attestation adds a second line of defense: the function proves at start‑up that it is running the exact code you signed.
+
+### 3.1 Using AWS Nitro Enclaves for attestation (preview)
+
+Nitro Enclaves provide an isolated compute environment with a cryptographic attestation document. You can launch a tiny enclave alongside your Lambda (via the new **Lambda Enclave** feature) that reads the function’s ZIP hash and compares it against the expected hash stored in Secrets Manager.
+
+**Enclave bootstrap (Rust example)**:
+
+```rust
+use aws_nitro_enclaves_attestation::AttestationDocument;
+use sha2::{Digest, Sha256};
+use std::fs;
+
+fn main() {
+    // Load the expected hash from Secrets Manager (omitted for brevity)
+    let expected = "d2c4a..."; // hex string
+
+    // Compute hash of the function code at /var/task (Lambda read‑only mount)
+    let mut hasher = Sha256::new();
+    for entry in walkdir::WalkDir::new("/var/task") {
+        let entry = entry.unwrap();
+        if entry.file_type().is_file() {
+            let data = fs::read(entry.path()).unwrap();
+            hasher.update(data);
+        }
+    }
+    let actual = hex::encode(hasher.finalize());
+
+    if actual == expected {
+        println!("Attestation succeeded");
+        // Signal Lambda to continue (e.g., write to a pipe)
+    } else {
+        eprintln!("Attestation failed: {} != {}", actual, expected);
+        std::process::exit(1);
+    }
+}
+```
+
+Deploy the enclave as a Lambda layer, add the `AWS_LAMBDA_EXEC_WRAPPER` environment variable to point to a wrapper script that launches the enclave first, and abort if it exits with a non‑zero status.
+
+### 3.2 Simpler approach: Lambda Extensions with a checksum validator
+
+If Nitro Enclaves feel heavyweight, a Lambda Extension written in Go can perform the same checksum validation at the **Init** phase:
+
+```go
+package main
+import (
+    "crypto/sha256"
+    "encoding/hex"
+    "io/ioutil"
+    "log"
+    "os"
+    "path/filepath"
+)
+
+func main() {
+    expected := os.Getenv("EXPECTED_CODE_HASH") // set via Secrets Manager
+    h := sha256.New()
+    filepath.Walk("/var/task", func(p string, info os.FileInfo, err error) error {
+        if err != nil || info.IsDir() { return err }
+        data, _ := ioutil.ReadFile(p)
+        h.Write(data)
+        return nil
+    })
+    actual := hex.EncodeToString(h.Sum(nil))
+    if actual != expected {
+        log.Fatalf("Code hash mismatch: %s != %s", actual, expected)
+    }
+    log.Println("Code hash verified")
+    // Keep the extension alive (no-op) so Lambda proceeds
+    select {}
+}
+```
+
+Add the compiled binary to a layer, set `EXPECTED_CODE_HASH` from Secrets Manager, and register the extension via the `AWS_LAMBDA_EXTENSION_API` environment variable. The extension runs before the function handler, guaranteeing that only untampered code reaches your FastAPI app.
+
+---
+
+## 4. Monitoring, alerting, and incident response
+
+Hardening stops most attacks, but you still need visibility.
+
+### 4.1 CloudWatch Insights for abnormal Lambda behavior
+
+Create a CloudWatch Logs Insights query that looks for unusually long cold‑start times (a possible indication of extra initialization work, e.g., a malicious payload):
+
+```sql
+fields @timestamp, @message
+| filter @message like /REPORT/ and @message like /Duration: (d+.?d*) ms/
+| stats avg(Duration) as avg_ms, max(Duration) as max_ms by function_name
+| filter max_ms > 5000
+```
+
+Set an alarm on `max_ms` > 5 seconds and route to an SNS topic.
+
+### 4.2 S3 Object Change Notifications for signed artifacts
+
+Enable S3 Event Notifications on the bucket that stores your ZIPs and signatures. If an object is overwritten without a matching signature, trigger a Lambda that rolls back the change and notifies security.
+
+```json
+{
+  "LambdaFunctionConfigurations": [{
+    "Id": "ArtifactGuard",
+    "LambdaFunctionArn": "arn:aws:lambda:us-east-1:123456789012:function:artifact‑guard",
+    "Events": ["s3:ObjectCreated:Put"]
+  }]
+}
+```
+
+The guard function can re‑verify the signature and, on failure, restore the previous version from S3 versioning.
+
+---
+
+## 5. Takeaway
+
+* **Reproducible builds** – Pin every dependency, build inside a clean Docker container, and produce deterministic ZIPs.
+* **Artifact signing** – Sign the Lambda layer and function packages with a private key stored in a secret manager; verify signatures before deployment.
+* **Runtime attestation** – Use Nitro Enclaves or a lightweight extension to hash the code at start‑up and compare it against a trusted value.
+* **Observability** – Monitor cold‑start latency, enforce S3 object change alerts, and keep versioned backups.
+
+By treating the build pipeline as part of your attack surface and adding cryptographic guarantees both at rest and at runtime, you dramatically reduce the chance that a supply‑chain compromise like the Claude Desktop trojan or a testing‑environment exfiltration can affect your production FastAPI services on AWS Lambda.
+
+---
+
+*References*
+
+1. Hacker News discussion of an alleged Claude Desktop trojan – https://twitter.com/addyosmani/status/2137276318526148657
+2. Google blog on unauthorized exfiltration from a testing environment – https://blog.google/innovation-and-ai/technology/safety-security/unauthorized-exfiltration-testing-environment/
